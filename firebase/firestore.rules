@@ -1,0 +1,392 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Planora)
+// ===============================================================
+//
+// Collection: users/{uid}
+//   - email: string (required, valid email, <= 120 chars)
+//   - displayName: string (required, 1..60 chars)
+//   - handle: string (required, 1..40 chars)
+//   - homeCity: string (required, <= 80 chars)
+//   - defaultCurrency: string (required, 3..4 chars)
+//   - travelTaste: map (required, keys: companions, interests, surprises, avoidances, specialNeeds)
+//   - stats: map (required, keys: countries, cities, stories — non-negative numbers)
+//   - updatedAt: timestamp (required)
+//
+// Collection: saved_folders/{folderId}
+//   - ownerId: string (required, immutable, matches auth.uid)
+//   - title: string (required, 1..100 chars)
+//   - city: string (required, <= 80 chars)
+//   - spotCount: number (required, >= 0)
+//   - spots: list (optional, <= 100 items)
+//
+// Collection: trips/{tripId}
+//   - title: string (required, 1..120 chars)
+//   - destination: map (required, keys: city, country, lat, lng)
+//   - startDate: string (required, YYYY-MM-DD, 10 chars)
+//   - endDate: string (required, YYYY-MM-DD, 10 chars)
+//   - status: string (required, one of: active, upcoming, completed, trashed)
+//   - createdBy: string (required, immutable, matches creator uid)
+//   - createdWithAI: bool (required)
+//   - memberIds: list (required, 1..10 uids; immutable for non-owner editors)
+//   - members: map (required, <= 10 entries; immutable for non-owner editors)
+//   - ledgerConfig: map (required, keys: baseCurrency, settlementCurrency, budgetMinor, sharePersonalByDefault, optional personalVisibilityByUid map<uid, bool>)
+//   - stopCount: number (required, 0..500)
+//   - totalSpentMinor: number (required, >= 0)
+//   - updatedAt: timestamp (required)
+//
+// Subcollection: trips/{tripId}/stops/{stopId}
+//   - dayIndex: number (required, 0..60)
+//   - orderRank: number (required)
+//   - title: string (required, 1..120 chars)
+//   - category: string (required, 1..40 chars)
+//   - startTime: string (required, <= 20 chars)
+//   - endTime: string (required, <= 20 chars)
+//   - statusBadge: string or null (optional, <= 24 chars)
+//   - note: string (required, <= 1000 chars)
+//   - location: map (required, keys: address, lat, lng)
+//   - transitToNext: map (optional, keys: mode, distanceM, durationMin)
+//   - updatedBy: string (required, <= 128 chars)
+//
+// Subcollection: trips/{tripId}/expenses/{expenseId}
+//   - title: string (required, 1..120 chars)
+//   - category: string (required, 1..30 chars)
+//   - amountMinor: number (required, > 0 && <= 100000000)
+//   - currency: string (required, 3..4 chars)
+//   - baseAmountMinor: number (required, >= 0)
+//   - fxRateUsed: number (required, > 0)
+//   - paidBy: string (required, <= 128 chars)
+//   - splitMode: string (required, one of: equal, exact, personal)
+//   - participants: list (required, 1..10 items)
+//   - shares: map (required, <= 10 entries)
+//   - visibility: string (required, one of: private, group)
+//   - spentAt: timestamp (required)
+//   - receiptUrl: string or null (optional, <= 500 chars)
+//   - createdBy: string (required, immutable, matches auth.uid)
+//
+// Collection: invites/{tokenHash}
+//   - Managed strictly by Express BFF via Firebase Admin SDK (client access denied).
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 120
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateYmd(val) {
+      return val is string && val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function getTrip(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId)).data;
+    }
+
+    function tripExists(tripId) {
+      return exists(/databases/$(database)/documents/trips/$(tripId));
+    }
+
+    function isTripMemberData(tripData) {
+      return isAuthenticated() && request.auth.uid in tripData.memberIds;
+    }
+
+    function isTripOwnerData(tripData) {
+      return isAuthenticated() && tripData.createdBy == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Domain Validators (Applied on BOTH create and update)
+    // ===============================================================
+    function isValidUser(data) {
+      return hasOnlyAllowedFields([
+          'email', 'displayName', 'handle', 'homeCity',
+          'defaultCurrency', 'travelTaste', 'stats', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'email', 'displayName', 'handle', 'homeCity',
+          'defaultCurrency', 'travelTaste', 'stats', 'updatedAt'
+        ])
+        && isValidEmail(data.email)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.handle is string && data.handle.size() >= 1 && data.handle.size() <= 40
+        && data.homeCity is string && data.homeCity.size() <= 80
+        && data.defaultCurrency is string && data.defaultCurrency.size() >= 3 && data.defaultCurrency.size() <= 4
+        && data.travelTaste is map
+        && data.travelTaste.keys().hasOnly(['companions', 'interests', 'surprises', 'avoidances', 'specialNeeds'])
+        && data.stats is map
+        && data.stats.keys().hasOnly(['countries', 'cities', 'stories'])
+        && data.stats.countries is number && data.stats.countries >= 0
+        && data.stats.cities is number && data.stats.cities >= 0
+        && data.stats.stories is number && data.stats.stories >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedFolder(data) {
+      return hasOnlyAllowedFields(['ownerId', 'title', 'city', 'spotCount', 'spots'])
+        && hasRequiredFields(['ownerId', 'title', 'city', 'spotCount'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.city is string && data.city.size() <= 80
+        && data.spotCount is number && data.spotCount >= 0 && data.spotCount <= 500
+        && (!('spots' in data) || isValidList(data.spots, 100));
+    }
+
+    function isValidTrip(data) {
+      return hasOnlyAllowedFields([
+          'title', 'destination', 'travelDateMode', 'startDate', 'endDate',
+          'tripDuration', 'preferredTravelPeriod', 'groupSize',
+          'budgetType', 'budgetCurrency', 'userBudgetMinor',
+          'status', 'createdBy', 'createdWithAI', 'memberIds', 'members',
+          'ledgerConfig', 'stopCount', 'totalSpentMinor', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'title', 'destination', 'startDate', 'endDate', 'status',
+          'createdBy', 'createdWithAI', 'memberIds', 'members',
+          'ledgerConfig', 'stopCount', 'totalSpentMinor', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.destination is map
+        && data.destination.keys().hasOnly(['city', 'country', 'lat', 'lng'])
+        && data.destination.city is string && data.destination.city.size() <= 80
+        && data.destination.country is string && data.destination.country.size() <= 60
+        && (
+          (('travelDateMode' in data) && data.travelDateMode == 'FLEXIBLE_DURATION')
+            ? (
+                data.startDate == null
+                && data.endDate == null
+                && ('tripDuration' in data)
+                && data.tripDuration is number
+                && data.tripDuration >= 1
+                && data.tripDuration <= 30
+              )
+            : (
+                isValidDateYmd(data.startDate)
+                && isValidDateYmd(data.endDate)
+                && (!('tripDuration' in data) || (data.tripDuration is number && data.tripDuration >= 1 && data.tripDuration <= 30))
+              )
+        )
+        && (!('travelDateMode' in data) || data.travelDateMode in ['SPECIFIC_DATES', 'FLEXIBLE_DURATION'])
+        && (!('preferredTravelPeriod' in data) || data.preferredTravelPeriod == null || (data.preferredTravelPeriod is string && data.preferredTravelPeriod.size() <= 80))
+        && (!('groupSize' in data) || data.groupSize == null || (data.groupSize is number && data.groupSize >= 1 && data.groupSize <= 50))
+        && (!('budgetType' in data) || data.budgetType == null || data.budgetType in ['PER_PERSON', 'TOTAL_GROUP'])
+        && (!('budgetCurrency' in data) || data.budgetCurrency == null || (data.budgetCurrency is string && data.budgetCurrency.size() >= 3 && data.budgetCurrency.size() <= 4))
+        && (!('userBudgetMinor' in data) || data.userBudgetMinor == null || (data.userBudgetMinor is number && data.userBudgetMinor >= 0))
+        && data.status in ['active', 'upcoming', 'completed', 'trashed']
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdWithAI is bool
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 10
+        && data.members is map && data.members.size() <= 10
+        && data.ledgerConfig is map
+        && data.ledgerConfig.keys().hasOnly([
+          'baseCurrency', 'settlementCurrency', 'budgetMinor',
+          'sharePersonalByDefault', 'personalVisibilityByUid'
+        ])
+        && (!('personalVisibilityByUid' in data.ledgerConfig)
+          || (data.ledgerConfig.personalVisibilityByUid is map
+            && data.ledgerConfig.personalVisibilityByUid.size() <= 10))
+        && data.stopCount is number && data.stopCount >= 0 && data.stopCount <= 500
+        && data.totalSpentMinor is number && data.totalSpentMinor >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiConversation(data, uid) {
+      return hasOnlyAllowedFields([
+          'userId', 'title', 'planningState', 'messages', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'userId', 'title', 'planningState', 'messages', 'updatedAt'
+        ])
+        && data.userId == uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.planningState is map
+        && data.messages is list && data.messages.size() <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStop(data) {
+      return hasOnlyAllowedFields([
+          'dayIndex', 'orderRank', 'title', 'category', 'startTime', 'endTime',
+          'statusBadge', 'note', 'location', 'transitToNext', 'updatedBy'
+        ])
+        && hasRequiredFields([
+          'dayIndex', 'orderRank', 'title', 'category', 'startTime', 'endTime',
+          'note', 'location', 'updatedBy'
+        ])
+        && data.dayIndex is number && data.dayIndex >= 0 && data.dayIndex <= 60
+        && data.orderRank is number
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.startTime is string && data.startTime.size() <= 20
+        && data.endTime is string && data.endTime.size() <= 20
+        && (!('statusBadge' in data) || data.statusBadge == null || (data.statusBadge is string && data.statusBadge.size() <= 24))
+        && data.note is string && data.note.size() <= 1000
+        && data.location is map && data.location.keys().hasOnly(['address', 'lat', 'lng'])
+        && (!('transitToNext' in data) || data.transitToNext == null || (data.transitToNext is map && data.transitToNext.keys().hasOnly(['mode', 'distanceM', 'durationMin'])))
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidExpense(data) {
+      return hasOnlyAllowedFields([
+          'title', 'category', 'amountMinor', 'currency', 'baseAmountMinor',
+          'fxRateUsed', 'paidBy', 'splitMode', 'participants', 'shares',
+          'visibility', 'spentAt', 'receiptUrl', 'createdBy'
+        ])
+        && hasRequiredFields([
+          'title', 'category', 'amountMinor', 'currency', 'baseAmountMinor',
+          'fxRateUsed', 'paidBy', 'splitMode', 'participants', 'shares',
+          'visibility', 'spentAt', 'createdBy'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 30
+        && data.amountMinor is number && data.amountMinor > 0 && data.amountMinor <= 100000000
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 4
+        && data.baseAmountMinor is number && data.baseAmountMinor >= 0
+        && data.fxRateUsed is number && data.fxRateUsed > 0
+        && data.paidBy is string && data.paidBy.size() >= 1 && data.paidBy.size() <= 128
+        && data.splitMode in ['equal', 'exact', 'personal']
+        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 10
+        && data.shares is map && data.shares.size() <= 10
+        && data.visibility in ['private', 'group']
+        && data.spentAt is timestamp
+        && (!('receiptUrl' in data) || data.receiptUrl == null || (data.receiptUrl is string && data.receiptUrl.size() <= 500))
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+    }
+
+    function canReadExpense(tripData, expenseData) {
+      return expenseData.visibility == 'group'
+        || expenseData.createdBy == request.auth.uid
+        || (
+          expenseData.visibility == 'private'
+          && ('personalVisibilityByUid' in tripData.ledgerConfig)
+          && (expenseData.createdBy in tripData.ledgerConfig.personalVisibilityByUid)
+          && tripData.ledgerConfig.personalVisibilityByUid[expenseData.createdBy] == true
+        );
+    }
+
+    // ===============================================================
+    // Collection Rules (Default Deny Everything Else)
+    // ===============================================================
+
+    // Private user profiles (strictly owner-only to prevent PII leaks)
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidUser(request.resource.data);
+      allow update: if isOwner(uid)
+        && isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['email']);
+      allow delete: if false;
+
+      // User-isolated Ask AI conversation history (strictly owner-only by Firebase UID)
+      match /ai_conversations/{conversationId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidAiConversation(request.resource.data, uid);
+        allow update: if isOwner(uid)
+          && areImmutableFieldsUnchanged(['userId'])
+          && isValidAiConversation(request.resource.data, uid);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Saved place folders (owner-only)
+    match /saved_folders/{folderId} {
+      allow read: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidSavedFolder(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidSavedFolder(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Trips and collaborative subcollections
+    match /trips/{tripId} {
+      allow read: if isTripMemberData(resource.data);
+      allow create: if isAuthenticated()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberIds
+        && isValidTrip(request.resource.data);
+      allow update: if isTripMemberData(resource.data)
+        && areImmutableFieldsUnchanged(['createdBy'])
+        && (isTripOwnerData(resource.data) || areImmutableFieldsUnchanged(['memberIds', 'members']))
+        && isValidTrip(request.resource.data);
+      allow delete: if isTripOwnerData(resource.data);
+
+      match /stops/{stopId} {
+        allow read: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
+        allow create, update: if tripExists(tripId)
+          && isTripMemberData(getTrip(tripId))
+          && isValidStop(request.resource.data);
+        allow delete: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if tripExists(tripId)
+          && isTripMemberData(getTrip(tripId))
+          && canReadExpense(getTrip(tripId), resource.data);
+        allow create: if tripExists(tripId)
+          && isTripMemberData(getTrip(tripId))
+          && request.resource.data.createdBy == request.auth.uid
+          && isValidExpense(request.resource.data);
+        allow update: if tripExists(tripId)
+          && isTripMemberData(getTrip(tripId))
+          && (resource.data.createdBy == request.auth.uid || isTripOwnerData(getTrip(tripId)))
+          && areImmutableFieldsUnchanged(['createdBy'])
+          && isValidExpense(request.resource.data);
+        allow delete: if tripExists(tripId)
+          && isTripMemberData(getTrip(tripId))
+          && (resource.data.createdBy == request.auth.uid || isTripOwnerData(getTrip(tripId)));
+      }
+
+      match /ai_threads/{threadId} {
+        allow read, write: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
+
+        match /messages/{msgId} {
+          allow read, write: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
+        }
+      }
+    }
+
+    // Invite tokens are managed strictly by the Express BFF via Firebase Admin SDK
+    match /invites/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // Explicit fallback deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,120 @@
+
+import 'dotenv/config';
+import { z } from 'zod';
+
+/**
+ * Validates backend environment variables at startup.
+ * API credentials remain optional to support local
+ * development, testing and phased implementation.
+ */
+
+const optionalSecret = z
+  .string()
+  .trim()
+  .optional()
+  .transform((value) => value || undefined);
+
+const envSchema = z.object({
+  // Server configuration
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+
+  NODE_ENV: z
+    .enum(['development', 'test', 'production'])
+    .default('development'),
+
+  CORS_ORIGIN: z
+    .string()
+    .default('http://localhost:8080,http://localhost:3000'),
+
+  // AI mock mode
+  AI_MOCK_MODE: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+
+  // Phase 1 — Firebase Admin SDK
+  FIREBASE_PROJECT_ID: optionalSecret,
+  FIREBASE_CLIENT_EMAIL: optionalSecret,
+
+  FIREBASE_PRIVATE_KEY: optionalSecret.transform(
+    (value) => value?.replace(/^["']|["']$/g, '').replace(/\\n/g, '\n')
+  ),
+
+  // Phase 2 — AI & Geo APIs
+  GEMINI_API_KEY: optionalSecret,
+  GROQ_API_KEY: optionalSecret,
+  GEOAPIFY_API_KEY: optionalSecret,
+
+  // Phase 3 — Currency Exchange
+  EXCHANGERATE_API_KEY: optionalSecret,
+
+  // Phase 4 — Cloudinary
+  CLOUDINARY_CLOUD_NAME: optionalSecret,
+  CLOUDINARY_API_KEY: optionalSecret,
+  CLOUDINARY_API_SECRET: optionalSecret,
+});
+
+const parsed = envSchema.safeParse(process.env);
+
+if (!parsed.success) {
+  console.error(
+    'Invalid environment configuration:',
+    parsed.error.flatten().fieldErrors
+  );
+
+  throw new Error('Environment validation failed.');
+}
+
+export const env = {
+  ...parsed.data,
+
+  corsOrigins: parsed.data.CORS_ORIGIN
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+};
+
+// Validate AI service availability
+if (
+  !env.AI_MOCK_MODE &&
+  !env.GEMINI_API_KEY &&
+  !env.GROQ_API_KEY
+) {
+  console.warn(
+    '[AI] No Gemini or Groq API key configured.'
+  );
+}
+
+// Safe configuration diagnostics
+// Never print actual API keys or private keys.
+console.log('[Environment Configuration]', {
+  PORT: env.PORT,
+  NODE_ENV: env.NODE_ENV,
+  AI_MOCK_MODE: env.AI_MOCK_MODE,
+
+  FIREBASE_PROJECT_ID: env.FIREBASE_PROJECT_ID,
+
+  FIREBASE_CLIENT_EMAIL:
+    Boolean(env.FIREBASE_CLIENT_EMAIL),
+
+  FIREBASE_PRIVATE_KEY:
+    Boolean(
+      env.FIREBASE_PRIVATE_KEY?.startsWith(
+        '-----BEGIN PRIVATE KEY-----'
+      )
+    ),
+
+  GEMINI_API_KEY: Boolean(env.GEMINI_API_KEY),
+  GROQ_API_KEY: Boolean(env.GROQ_API_KEY),
+  GEOAPIFY_API_KEY: Boolean(env.GEOAPIFY_API_KEY),
+  EXCHANGERATE_API_KEY: Boolean(env.EXCHANGERATE_API_KEY),
+
+  CLOUDINARY_CLOUD_NAME:
+    Boolean(env.CLOUDINARY_CLOUD_NAME),
+
+  CLOUDINARY_API_KEY:
+    Boolean(env.CLOUDINARY_API_KEY),
+
+  CLOUDINARY_API_SECRET:
+    Boolean(env.CLOUDINARY_API_SECRET),
+});

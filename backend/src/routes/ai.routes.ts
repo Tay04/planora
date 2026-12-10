@@ -1,0 +1,289 @@
+import { Router } from 'express';
+import { AppError } from '../middleware/errorHandler.js';
+import type { AuthenticatedRequest } from '../middleware/verifyFirebaseToken.js';
+import { RequestCancelledError } from '../services/ai/gemini.js';
+import type { AiOrchestrator } from '../services/ai/orchestrator.js';
+import {
+  judgeRouteRequestSchema,
+  parseLinkRequestSchema,
+  scanReceiptRequestSchema,
+  translatePhotoRequestSchema,
+  type Phase4AiToolsService,
+} from '../services/ai/phase4Tools.js';
+import {
+  aiChatRequestSchema,
+  aiGeneratePlanRequestSchema,
+} from '../services/ai/schemas.js';
+
+/**
+ * AI assistant routes:
+ * - POST /api/v1/ai/chat           (standard JSON response)
+ * - POST /api/v1/ai/chat/stream    (real NDJSON progress events + cancellation via AbortController)
+ * - POST /api/v1/ai/generate-plan  (direct itinerary generation for complete validated state)
+ * - POST /api/v1/ai/scan-receipt   (Phase 4 multimodal receipt OCR for AI Log)
+ * - POST /api/v1/ai/translate-photo (Phase 4 multimodal menu/sign English translator)
+ * - POST /api/v1/ai/parse-link     (Phase 4 travel blog URL / text stop extractor + Geoapify grounding)
+ * - POST /api/v1/ai/judge-route    (Phase 4 itinerary pacing, backtracking & weather judge)
+ */
+export function createAiRouter(
+  orchestrator: AiOrchestrator,
+  phase4Tools?: Phase4AiToolsService,
+) {
+  const router = Router();
+
+  router.post('/ai/chat', async (req: AuthenticatedRequest, res, next) => {
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const parsed = aiChatRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_AI_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid AI chat request payload.',
+        );
+      }
+
+      const result = await orchestrator.chat(parsed.data, {
+        userId: req.user?.uid ?? '',
+        signal: abortController.signal,
+      });
+
+      res.status(200).json({
+        ok: true,
+        data: result.data,
+        meta: result.meta,
+      });
+    } catch (err) {
+      if (err instanceof RequestCancelledError) {
+        if (!res.writableEnded) {
+          res.status(499).json({
+            ok: false,
+            error: {
+              code: 'GENERATION_CANCELLED',
+              message: err.message,
+              retryable: true,
+            },
+          });
+        }
+        return;
+      }
+      next(err);
+    }
+  });
+
+  /**
+   * Streams real backend processing states as newline-delimited JSON (NDJSON):
+   * - `{"type":"status","status":"CONVERTING_CURRENCY","message":"Converting your currency..."}`
+   * - `{"type":"result","ok":true,"data":{...},"meta":{...}}`
+   * Never uses fake timers — every event corresponds to an actual backend pipeline stage.
+   */
+  router.post('/ai/chat/stream', async (req: AuthenticatedRequest, res) => {
+    const parsed = aiChatRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: {
+          code: 'INVALID_AI_REQUEST',
+          message: parsed.error.issues[0]?.message ?? 'Invalid AI chat request payload.',
+          retryable: false,
+        },
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const writeLine = (payload: unknown) => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    try {
+      const result = await orchestrator.chat(parsed.data, {
+        userId: req.user?.uid ?? '',
+        signal: abortController.signal,
+        onProgress: (event) => {
+          writeLine({ type: 'status', ...event });
+        },
+      });
+
+      writeLine({
+        type: 'result',
+        ok: true,
+        data: result.data,
+        meta: result.meta,
+      });
+      res.end();
+    } catch (err) {
+      if (err instanceof RequestCancelledError) {
+        writeLine({
+          type: 'error',
+          ok: false,
+          error: {
+            code: 'GENERATION_CANCELLED',
+            message: err.message,
+            retryable: true,
+          },
+        });
+        res.end();
+        return;
+      }
+      const appErr =
+        err instanceof AppError
+          ? err
+          : new AppError(
+              500,
+              'AI_STREAM_ERROR',
+              err instanceof Error ? err.message : 'Unexpected AI streaming error.',
+              true,
+            );
+      writeLine({
+        type: 'error',
+        ok: false,
+        error: {
+          code: appErr.code,
+          message: appErr.message,
+          retryable: appErr.retryable,
+        },
+      });
+      res.end();
+    }
+  });
+
+  router.post('/ai/generate-plan', async (req: AuthenticatedRequest, res, next) => {
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const parsed = aiGeneratePlanRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_PLAN_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid itinerary generation request.',
+        );
+      }
+
+      const result = await orchestrator.generatePlan(parsed.data, {
+        signal: abortController.signal,
+      });
+      res.status(200).json({
+        ok: true,
+        data: result.data,
+        meta: result.meta,
+      });
+    } catch (err) {
+      if (err instanceof RequestCancelledError) {
+        if (!res.writableEnded) {
+          res.status(499).json({
+            ok: false,
+            error: {
+              code: 'GENERATION_CANCELLED',
+              message: err.message,
+              retryable: true,
+            },
+          });
+        }
+        return;
+      }
+      next(err);
+    }
+  });
+
+  router.post('/ai/scan-receipt', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (!phase4Tools) {
+        throw new AppError(503, 'VISION_UNAVAILABLE', 'Receipt scanner service is not mounted.');
+      }
+      const parsed = scanReceiptRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_RECEIPT_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid receipt scan payload.',
+        );
+      }
+      const result = await phase4Tools.scanReceipt(parsed.data);
+      res.status(200).json({ ok: true, data: result.data, meta: result.meta });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ai/translate-photo', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (!phase4Tools) {
+        throw new AppError(503, 'VISION_UNAVAILABLE', 'Photo translator service is not mounted.');
+      }
+      const parsed = translatePhotoRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_TRANSLATE_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid photo translation payload.',
+        );
+      }
+      const result = await phase4Tools.translatePhoto(parsed.data);
+      res.status(200).json({ ok: true, data: result.data, meta: result.meta });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ai/parse-link', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (!phase4Tools) {
+        throw new AppError(503, 'PARSER_UNAVAILABLE', 'Link parser service is not mounted.');
+      }
+      const parsed = parseLinkRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_PARSE_LINK_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid parse-link request payload.',
+        );
+      }
+      const result = await phase4Tools.parseLink(parsed.data);
+      res.status(200).json({ ok: true, data: result.data, meta: result.meta });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/ai/judge-route', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (!phase4Tools) {
+        throw new AppError(503, 'JUDGE_UNAVAILABLE', 'Itinerary judge service is not mounted.');
+      }
+      const parsed = judgeRouteRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_JUDGE_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid itinerary judge request payload.',
+        );
+      }
+      const result = await phase4Tools.judgeRoute(parsed.data);
+      res.status(200).json({ ok: true, data: result.data, meta: result.meta });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}

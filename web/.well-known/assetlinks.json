@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.example.cp2planora",
+      "sha256_cert_fingerprints": [
+        "47:E2:A3:30:DC:16:86:B5:C8:6F:52:91:98:00:90:A6:46:2F:05:B6:51:39:9D:42:19:1E:89:36:68:4C:90:DA"
+      ]
+    }
+  }
+]
