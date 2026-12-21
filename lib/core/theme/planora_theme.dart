@@ -1,7 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'planora_colors.dart';
+import 'planora_page_transitions.dart';
 import 'planora_tokens.dart';
 import 'planora_typography.dart';
+
+export 'planora_page_transitions.dart';
 
 /// Builds the unified Material 3 theme configured with the Planora UI tokens.
 abstract final class PlanoraTheme {
@@ -43,18 +46,18 @@ abstract final class PlanoraTheme {
       colorScheme: colorScheme,
       scaffoldBackgroundColor: PlanoraColors.canvas,
       textTheme: textTheme,
-      // Globally disable left-to-right edge swipe-back transitions (including
-      // Cupertino's interactive pop gesture on iOS/macOS) so users navigate
-      // strictly via explicit Back buttons or Bottom Navigation, while keeping
-      // Swipe-to-Delete, FlutterMap dragging, horizontal scroll & Bottom Sheets intact.
+      // Globally apply Planora's 300ms iOS-style Parallax Screen Transition
+      // (100% opaque, Ease Out Cubic, no Fade/Blur/Scale, no swipe-back gesture)
+      // identically across Android, iOS, and Web while leaving Bottom Navigation
+      // and Bottom Sheets untouched.
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
-          TargetPlatform.android: PlanoraNoSwipePageTransitionsBuilder(),
-          TargetPlatform.iOS: PlanoraNoSwipePageTransitionsBuilder(),
-          TargetPlatform.macOS: PlanoraNoSwipePageTransitionsBuilder(),
-          TargetPlatform.windows: PlanoraNoSwipePageTransitionsBuilder(),
-          TargetPlatform.linux: PlanoraNoSwipePageTransitionsBuilder(),
-          TargetPlatform.fuchsia: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.android: PlanoraParallaxPageTransitionsBuilder(),
+          TargetPlatform.iOS: PlanoraParallaxPageTransitionsBuilder(),
+          TargetPlatform.macOS: PlanoraParallaxPageTransitionsBuilder(),
+          TargetPlatform.windows: PlanoraParallaxPageTransitionsBuilder(),
+          TargetPlatform.linux: PlanoraParallaxPageTransitionsBuilder(),
+          TargetPlatform.fuchsia: PlanoraParallaxPageTransitionsBuilder(),
         },
       ),
       splashColor: PlanoraColors.accentSoft.withValues(alpha: 0.7),
@@ -137,41 +140,6 @@ abstract final class PlanoraTheme {
             width: PlanoraStrokes.emphasis,
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Smooth, non-gesture-driven page transition applied across all platforms.
-/// Deliberately omits `CupertinoRouteTransitionMixin`'s left-edge drag detector
-/// so swiping left-to-right can never pop any Planora route.
-class PlanoraNoSwipePageTransitionsBuilder extends PageTransitionsBuilder {
-  const PlanoraNoSwipePageTransitionsBuilder();
-
-  @override
-  Widget buildTransitions<T>(
-    PageRoute<T> route,
-    BuildContext context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    if (MediaQuery.disableAnimationsOf(context)) {
-      return child;
-    }
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    return FadeTransition(
-      opacity: curved,
-      child: SlideTransition(
-        position: Tween<Offset>(
-          begin: const Offset(0.04, 0),
-          end: Offset.zero,
-        ).animate(curved),
-        child: child,
       ),
     );
   }
