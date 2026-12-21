@@ -598,6 +598,8 @@ class _ItineraryEditScreenState extends ConsumerState<ItineraryEditScreen> {
 
     final hasChanges = _hasActualChanges;
 
+    final showBatchActionBar = _selectedIds.isNotEmpty && canEdit;
+
     return PopScope(
       canPop: !hasChanges,
       onPopInvokedWithResult: (didPop, _) async {
@@ -648,9 +650,7 @@ class _ItineraryEditScreenState extends ConsumerState<ItineraryEditScreen> {
           ],
         ),
         body: SelectionContainer.disabled(
-          child: Stack(
-            children: [
-              LayoutBuilder(
+          child: LayoutBuilder(
                 builder: (context, constraints) {
                   final availableWidth = constraints.maxWidth;
                   final contentWidth = availableWidth > 720 + (pad * 2)
@@ -773,7 +773,9 @@ class _ItineraryEditScreenState extends ConsumerState<ItineraryEditScreen> {
                   slivers.add(
                     SliverToBoxAdapter(
                       child: SizedBox(
-                        height: _selectedIds.isNotEmpty ? 104 : 36,
+                        height: showBatchActionBar
+                            ? 24
+                            : 36 + MediaQuery.paddingOf(context).bottom,
                       ),
                     ),
                   );
@@ -784,59 +786,58 @@ class _ItineraryEditScreenState extends ConsumerState<ItineraryEditScreen> {
                     slivers: slivers,
                   );
                 },
-              ),
-
-              // Bottom Batch Action Bar ("Move to" & "Delete" ONLY — NO Copy!)
-              if (_selectedIds.isNotEmpty && canEdit)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: SafeArea(
-                    top: false,
-                    child: Container(
-                      padding: EdgeInsets.fromLTRB(pad, 12, pad, 14),
-                      decoration: const BoxDecoration(
-                        color: PlanoraColors.surface,
-                        border:
-                            Border(top: BorderSide(color: PlanoraColors.border)),
-                      ),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 460),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: PlanoraButton(
-                                  key: const ValueKey('edit-mode-move-btn'),
-                                  label: 'Move to',
-                                  icon: LucideIcons.arrowRightCircle,
-                                  variant: PlanoraButtonVariant.primary,
-                                  fullWidth: true,
-                                  onPressed: _batchMoveSelected,
-                                ),
+          ),
+        ),
+        // Opaque bottom bar anchored flush to the screen bottom (covering Safe Area)
+        // so scrolled itinerary rows never bleed underneath Move to / Delete.
+        bottomNavigationBar: showBatchActionBar
+            ? Container(
+                key: const ValueKey('edit-mode-bottom-action-bar'),
+                decoration: const BoxDecoration(
+                  color: PlanoraColors.surface,
+                  border: Border(
+                    top: BorderSide(color: PlanoraColors.border),
+                  ),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(pad, 12, pad, 14),
+                    child: Center(
+                      heightFactor: 1.0,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 460),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: PlanoraButton(
+                                key: const ValueKey('edit-mode-move-btn'),
+                                label: 'Move to',
+                                icon: LucideIcons.arrowRightCircle,
+                                variant: PlanoraButtonVariant.primary,
+                                fullWidth: true,
+                                onPressed: _batchMoveSelected,
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: PlanoraButton(
-                                  key: const ValueKey('edit-mode-delete-btn'),
-                                  label: 'Delete',
-                                  icon: LucideIcons.trash2,
-                                  hasError: true,
-                                  fullWidth: true,
-                                  onPressed: _batchDeleteSelected,
-                                ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: PlanoraButton(
+                                key: const ValueKey('edit-mode-delete-btn'),
+                                label: 'Delete',
+                                icon: LucideIcons.trash2,
+                                hasError: true,
+                                fullWidth: true,
+                                onPressed: _batchDeleteSelected,
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
                 ),
-            ],
-          ),
-        ),
+              )
+            : null,
       ),
     );
   }
