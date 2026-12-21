@@ -16,11 +16,21 @@ class TravelTaste {
   final List<String> avoidances;
   final List<String> specialNeeds;
 
+  bool get isEmpty =>
+      companions.isEmpty &&
+      interests.isEmpty &&
+      surprises.isEmpty &&
+      avoidances.isEmpty &&
+      specialNeeds.isEmpty;
+
+  bool get hasAny => !isEmpty;
+
+  /// Brand-new users start with completely empty travel preferences (no pre-selected defaults).
   factory TravelTaste.empty() => const TravelTaste(
-        companions: ['Solo & Friends'],
-        interests: ['Local Food', 'Heritage'],
-        surprises: ['Hidden Gems'],
-        avoidances: ['Early 6 AM Starts'],
+        companions: [],
+        interests: [],
+        surprises: [],
+        avoidances: [],
         specialNeeds: [],
       );
 
@@ -85,6 +95,8 @@ class UserProfile {
     required this.displayName,
     required this.handle,
     required this.homeCity,
+    this.photoUrl,
+    this.gender,
     required this.defaultCurrency,
     required this.travelTaste,
     required this.stats,
@@ -96,6 +108,8 @@ class UserProfile {
   final String displayName;
   final String handle;
   final String homeCity;
+  final String? photoUrl;
+  final String? gender; // 'male' | 'female' | null
   final String defaultCurrency;
   final TravelTaste travelTaste;
   final TravelStats stats;
@@ -112,6 +126,10 @@ class UserProfile {
     String? displayName,
     String? handle,
     String? homeCity,
+    String? photoUrl,
+    bool clearPhotoUrl = false,
+    String? gender,
+    bool clearGender = false,
     String? defaultCurrency,
     TravelTaste? travelTaste,
     TravelStats? stats,
@@ -123,6 +141,8 @@ class UserProfile {
       displayName: displayName ?? this.displayName,
       handle: handle ?? this.handle,
       homeCity: homeCity ?? this.homeCity,
+      photoUrl: clearPhotoUrl ? null : (photoUrl ?? this.photoUrl),
+      gender: clearGender ? null : (gender ?? this.gender),
       defaultCurrency: defaultCurrency ?? this.defaultCurrency,
       travelTaste: travelTaste ?? this.travelTaste,
       stats: stats ?? this.stats,
@@ -137,13 +157,21 @@ class UserProfile {
         : (rawUpdated is String
             ? DateTime.tryParse(rawUpdated) ?? DateTime.now()
             : DateTime.now());
+    final rawGender = (map['gender'] as String?)?.trim().toLowerCase();
+    final parsedGender =
+        (rawGender == 'male' || rawGender == 'female') ? rawGender : null;
+    final rawPhoto = (map['photoUrl'] as String?)?.trim();
+    final parsedPhoto =
+        (rawPhoto != null && rawPhoto.isNotEmpty) ? rawPhoto : null;
 
     return UserProfile(
       uid: uid,
       email: (map['email'] as String?) ?? '',
       displayName: (map['displayName'] as String?) ?? 'Traveler',
       handle: (map['handle'] as String?) ?? '@traveler',
-      homeCity: (map['homeCity'] as String?) ?? 'Kuala Lumpur, MY',
+      homeCity: (map['homeCity'] as String?) ?? '',
+      photoUrl: parsedPhoto,
+      gender: parsedGender,
       defaultCurrency: (map['defaultCurrency'] as String?) ?? 'SGD',
       travelTaste: TravelTaste.fromMap(
         map['travelTaste'] as Map<String, dynamic>?,
@@ -153,14 +181,34 @@ class UserProfile {
     );
   }
 
-  Map<String, dynamic> toMap() => {
-        'email': email,
-        'displayName': displayName,
-        'handle': handle,
-        'homeCity': homeCity,
-        'defaultCurrency': defaultCurrency,
-        'travelTaste': travelTaste.toMap(),
-        'stats': stats.toMap(),
-        'updatedAt': Timestamp.fromDate(updatedAt),
-      };
+  Map<String, dynamic> toMap() {
+    String clamp(String raw, int maxLen, {String fallback = ''}) {
+      final t = raw.trim();
+      if (t.isEmpty) return fallback;
+      return t.length <= maxLen ? t : t.substring(0, maxLen).trim();
+    }
+
+    final safePhoto = photoUrl?.trim();
+    final validPhoto = (safePhoto != null &&
+            safePhoto.isNotEmpty &&
+            safePhoto.length <= 1500)
+        ? safePhoto
+        : null;
+    final rawGender = gender?.trim().toLowerCase();
+    final validGender =
+        (rawGender == 'male' || rawGender == 'female') ? rawGender : null;
+
+    return {
+      'email': email,
+      'displayName': clamp(displayName, 60, fallback: 'Traveler'),
+      'handle': clamp(handle, 40, fallback: '@traveler'),
+      'homeCity': clamp(homeCity, 80),
+      'photoUrl': validPhoto,
+      'gender': validGender,
+      'defaultCurrency': clamp(defaultCurrency.toUpperCase(), 4, fallback: 'SGD'),
+      'travelTaste': travelTaste.toMap(),
+      'stats': stats.toMap(),
+      'updatedAt': Timestamp.fromDate(updatedAt),
+    };
+  }
 }

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { env } from '../../config/env.js';
 import { AppError } from '../../middleware/errorHandler.js';
 
-export type MediaUploadFolder = 'receipts' | 'menus' | 'avatars';
+export type MediaUploadFolder = 'receipts' | 'menus' | 'avatars' | 'covers';
 
 export interface SignedUploadParams {
   cloudName: string;

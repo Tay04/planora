@@ -13,8 +13,7 @@ healthRouter.get('/health', (_req, res) => {
     data: {
       service: 'planora-bff',
       status: 'healthy',
-      phase: 'phase-3',
-      aiMode: env.AI_MOCK_MODE ? 'mock' : 'live',
+      aiMode: 'live',
       providers: {
         geminiConfigured: Boolean(env.GEMINI_API_KEY),
         groqConfigured: Boolean(env.GROQ_API_KEY),

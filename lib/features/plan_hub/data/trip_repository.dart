@@ -1,19 +1,19 @@
-import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../domain/trip_models.dart';
-import 'demo_fixtures.dart';
 
 abstract class TripRepository {
   Stream<List<Trip>> watchTrips(String uid);
   Stream<List<Trip>> watchTrashedTrips(String uid);
   Stream<Trip?> watchTrip(String tripId);
   Stream<List<TripStop>> watchStops(String tripId);
+  Stream<List<TripVersionSnapshot>> watchVersions(String tripId);
   Stream<List<SavedFolder>> watchSavedFolders(String uid);
 
   Future<Trip> createTrip({
     required String uid,
     required String ownerName,
     required String ownerInitials,
+    String? ownerPhotoUrl,
     required String title,
     required String destinationCity,
     TravelDateMode travelDateMode = TravelDateMode.specificDates,
@@ -34,15 +34,107 @@ abstract class TripRepository {
   });
 
   Future<void> updateTrip(Trip trip);
-  Future<void> updateTripBudget(String tripId, int budgetMinor);
-  Future<void> moveTripToTrash(String tripId);
-  Future<void> restoreTripFromTrash(String tripId);
-  Future<void> deleteTripPermanently(String tripId);
+  Future<void> updateTripBudget(
+    String tripId,
+    int budgetMinor, {
+    String? ownerUid,
+    String? budgetType,
+    String? budgetCurrency,
+  });
+
+  /// Updates ONLY the calling member's own individual budget in `settlementCurrency`
+  /// minor units (`ledgerConfig.memberBudgetsMinor.<uid>`). Allowed for Owner,
+  /// Editor, and Viewer; uses a targeted key update so concurrent edits by
+  /// different members never overwrite each other.
+  Future<void> updateMyMemberBudget({
+    required String tripId,
+    required String uid,
+    required int myBudgetMinor,
+  });
+
+  /// Owner-only Whole Group Budget update with proportionally redistributed
+  /// per-member budgets & reserved unjoined traveller share.
+  Future<void> updateWholeGroupBudget({
+    required String tripId,
+    required String ownerUid,
+    required int newGroupBudgetMinor,
+    required Map<String, int> memberBudgetsMinor,
+    required int unjoinedSlotBudgetMinor,
+    required String budgetCurrency,
+  });
+  Future<void> moveTripToTrash(String tripId, {String? ownerUid});
+  Future<void> restoreTripFromTrash(String tripId, {String? ownerUid});
+  Future<void> deleteTripPermanently(String tripId, {String? ownerUid});
 
   Future<TripStop> addStop(String tripId, TripStop stop);
+  Future<List<TripStop>> batchAddStops(String tripId, List<TripStop> stops);
   Future<void> updateStop(String tripId, TripStop stop);
   Future<void> reorderStop(String tripId, String stopId, double newOrderRank);
   Future<void> deleteStop(String tripId, String stopId);
+
+  Future<void> batchCommitItineraryEdits({
+    required String tripId,
+    required List<TripStop> updatedStops,
+    required List<String> deletedStopIds,
+  });
+
+  /// Automatically records a real version snapshot:
+  /// - Skips if nothing changed (identical content fingerprint)
+  /// - When [beforeTrip] & [beforeStops] are supplied, captures the pre-change
+  ///   checkpoint snapshot so Version Preview displays the prior state before
+  ///   the edit/burst and Restore reverts cleanly
+  /// - Merges edits by the same user within 5 minutes (preserving the pre-merge
+  ///   original snapshot and accumulating all change summaries)
+  /// - Caps stored history to the 10 most recent versions
+  Future<void> recordAutoVersion({
+    required Trip trip,
+    required List<TripStop> stops,
+    Trip? beforeTrip,
+    List<TripStop>? beforeStops,
+    required String summary,
+    required String savedByUid,
+    required String savedByName,
+    String? savedByInitials,
+    String? savedByPhotoUrl,
+    bool forceNew = false,
+    DateTime? now,
+  });
+
+  Future<void> saveVersionSnapshot({
+    required Trip trip,
+    required List<TripStop> stops,
+    required String label,
+    required String savedByUid,
+    required String savedByName,
+  });
+
+  Future<void> restoreVersionSnapshot({
+    required Trip currentTrip,
+    required List<TripStop> currentStops,
+    required TripVersionSnapshot version,
+    required String restoredByUid,
+    required String restoredByName,
+    String? restoredByInitials,
+    String? restoredByPhotoUrl,
+  });
+
+  Future<void> syncMemberProfileAcrossTrips({
+    required String uid,
+    required String name,
+    required String initials,
+    String? photoUrl,
+  });
+
+  Future<void> updateTripMemberRole({
+    required String tripId,
+    required String memberUid,
+    required String role,
+  });
+
+  Future<void> removeTripMember({
+    required String tripId,
+    required String memberUid,
+  });
 }
 
 /// Real Cloud Firestore Trip & Stop repository with atomic batches & O(1) reorder.
@@ -56,6 +148,9 @@ class FirestoreTripRepository implements TripRepository {
 
   CollectionReference<Map<String, dynamic>> _stops(String tripId) =>
       _trips.doc(tripId).collection('stops');
+
+  CollectionReference<Map<String, dynamic>> _versions(String tripId) =>
+      _trips.doc(tripId).collection('versions');
 
   @override
   Stream<List<Trip>> watchTrips(String uid) {
@@ -80,7 +175,7 @@ class FirestoreTripRepository implements TripRepository {
         .map((snap) {
       final list = snap.docs
           .map((d) => Trip.fromMap(d.id, d.data()))
-          .where((t) => t.status == TripStatus.trashed)
+          .where((t) => t.status == TripStatus.trashed && t.createdBy == uid)
           .toList()
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       return list;
@@ -112,6 +207,19 @@ class FirestoreTripRepository implements TripRepository {
   }
 
   @override
+  Stream<List<TripVersionSnapshot>> watchVersions(String tripId) {
+    return _versions(tripId)
+        .orderBy('createdAt', descending: true)
+        .limit(10)
+        .snapshots()
+        .map(
+          (snap) => snap.docs
+              .map((d) => TripVersionSnapshot.fromMap(d.id, tripId, d.data()))
+              .toList(),
+        );
+  }
+
+  @override
   Stream<List<SavedFolder>> watchSavedFolders(String uid) {
     return _firestore
         .collection('saved_folders')
@@ -126,6 +234,7 @@ class FirestoreTripRepository implements TripRepository {
     required String uid,
     required String ownerName,
     required String ownerInitials,
+    String? ownerPhotoUrl,
     required String title,
     required String destinationCity,
     TravelDateMode travelDateMode = TravelDateMode.specificDates,
@@ -144,16 +253,31 @@ class FirestoreTripRepository implements TripRepository {
     String baseCurrency = 'SGD',
     int budgetMinor = 0,
   }) async {
+    final trimmedUid = uid.trim();
+    if (trimmedUid.isEmpty) {
+      throw StateError('Please sign in to create a trip plan.');
+    }
     final docRef = _trips.doc();
     final now = DateTime.now();
     final isFlexible = travelDateMode == TravelDateMode.flexibleDuration ||
         startDate == null ||
         endDate == null;
+    final cleanBaseCurrency = baseCurrency.trim().toUpperCase().length >= 3 &&
+            baseCurrency.trim().toUpperCase().length <= 4
+        ? baseCurrency.trim().toUpperCase()
+        : 'SGD';
+    final cleanBudgetCurrency = budgetCurrency != null &&
+            budgetCurrency.trim().toUpperCase().length >= 3 &&
+            budgetCurrency.trim().toUpperCase().length <= 4
+        ? budgetCurrency.trim().toUpperCase()
+        : null;
     final trip = Trip(
       id: docRef.id,
-      title: title.trim(),
+      title: title.trim().isEmpty ? 'Untitled Trip' : title.trim(),
       destination: TripDestination(
-        city: destinationCity.trim(),
+        city: destinationCity.trim().isEmpty
+            ? 'Destination'
+            : destinationCity.trim(),
         country: destinationCountry.trim(),
         lat: destinationLat,
         lng: destinationLng,
@@ -163,36 +287,56 @@ class FirestoreTripRepository implements TripRepository {
           : TravelDateMode.specificDates,
       startDate: isFlexible ? null : startDate,
       endDate: isFlexible ? null : endDate,
-      tripDuration: tripDuration ??
-          (!isFlexible
-              ? (endDate.difference(startDate).inDays + 1).clamp(1, 30)
-              : 1),
+      tripDuration: (tripDuration ??
+              (!isFlexible
+                  ? (endDate.difference(startDate).inDays + 1)
+                  : 1))
+          .clamp(1, 30),
       preferredTravelPeriod: preferredTravelPeriod,
       groupSize: groupSize,
       budgetType: budgetType,
-      budgetCurrency: budgetCurrency,
-      userBudgetMinor: userBudgetMinor,
+      budgetCurrency: cleanBudgetCurrency,
+      userBudgetMinor:
+          userBudgetMinor != null && userBudgetMinor >= 0 ? userBudgetMinor : null,
       status: TripStatus.upcoming,
-      createdBy: uid,
+      createdBy: trimmedUid,
       createdWithAI: createdWithAI,
-      memberIds: [uid],
+      memberIds: [trimmedUid],
       members: {
-        uid: TripMember(
-          uid: uid,
-          name: ownerName,
-          initials: ownerInitials,
+        trimmedUid: TripMember(
+          uid: trimmedUid,
+          name: ownerName.trim().isEmpty ? 'Traveler' : ownerName.trim(),
+          initials: ownerInitials.trim().isEmpty ? 'TR' : ownerInitials.trim(),
           role: 'owner',
+          photoUrl: ownerPhotoUrl,
         ),
       },
       ledgerConfig: TripLedgerConfig(
-        baseCurrency: baseCurrency,
-        budgetMinor: budgetMinor,
+        baseCurrency: cleanBaseCurrency,
+        budgetMinor: budgetMinor < 0 ? 0 : budgetMinor,
       ),
       stopCount: 0,
       totalSpentMinor: 0,
       updatedAt: now,
     );
     await docRef.set(trip.toMap());
+    // Automatically record initial version ("Created the trip") — non-fatal so
+    // trip creation never fails if version subcollection write is temporarily blocked.
+    try {
+      await recordAutoVersion(
+        trip: trip,
+        stops: const [],
+        summary: 'Created the trip',
+        savedByUid: trimmedUid,
+        savedByName: ownerName,
+        savedByInitials: ownerInitials,
+        savedByPhotoUrl: ownerPhotoUrl,
+        forceNew: true,
+        now: now,
+      );
+    } catch (_) {
+      // Non-fatal: trip document is already created.
+    }
     return trip;
   }
 
@@ -204,37 +348,177 @@ class FirestoreTripRepository implements TripRepository {
   }
 
   @override
-  Future<void> updateTripBudget(String tripId, int budgetMinor) async {
-    await _trips.doc(tripId).update({
-      'ledgerConfig.budgetMinor': budgetMinor < 0 ? 0 : budgetMinor,
+  Future<void> updateTripBudget(
+    String tripId,
+    int budgetMinor, {
+    String? ownerUid,
+    String? budgetType,
+    String? budgetCurrency,
+  }) async {
+    final docRef = _trips.doc(tripId);
+    String? existingSettlementCurrency;
+    final snap = await docRef.get();
+    final data = snap.data();
+    if (snap.exists && data != null) {
+      if (ownerUid != null && ownerUid.isNotEmpty) {
+        final createdBy = (data['createdBy'] as String?) ?? '';
+        if (createdBy != ownerUid) {
+          throw StateError('Only the trip owner can edit the trip budget.');
+        }
+      }
+      final ledger = data['ledgerConfig'] as Map<String, dynamic>?;
+      existingSettlementCurrency =
+          (ledger?['settlementCurrency'] as String?) ??
+              (ledger?['baseCurrency'] as String?);
+    }
+    final cleanMinor = budgetMinor < 0 ? 0 : budgetMinor;
+    final resolvedCurrency = (budgetCurrency?.trim().isNotEmpty == true
+            ? budgetCurrency!.trim().toUpperCase()
+            : existingSettlementCurrency?.trim().toUpperCase());
+    final cleanBudgetType = budgetType?.trim().toUpperCase();
+    await docRef.update({
+      'ledgerConfig.budgetMinor': cleanMinor,
+      'userBudgetMinor': cleanMinor,
+      if (resolvedCurrency != null && resolvedCurrency.isNotEmpty)
+        'budgetCurrency': resolvedCurrency,
+      if (cleanBudgetType == 'PER_PERSON' || cleanBudgetType == 'TOTAL_GROUP')
+        'budgetType': cleanBudgetType,
       'updatedAt': FieldValue.serverTimestamp(),
     });
   }
 
   @override
-  Future<void> moveTripToTrash(String tripId) async {
+  Future<void> updateMyMemberBudget({
+    required String tripId,
+    required String uid,
+    required int myBudgetMinor,
+  }) async {
+    final trimmedUid = uid.trim();
+    if (trimmedUid.isEmpty) {
+      throw StateError('Authentication required to update your personal budget.');
+    }
+    final cleanMinor = myBudgetMinor < 0 ? 0 : myBudgetMinor;
     await _trips.doc(tripId).update({
+      'ledgerConfig.memberBudgetsMinor.$trimmedUid': cleanMinor,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  @override
+  Future<void> updateWholeGroupBudget({
+    required String tripId,
+    required String ownerUid,
+    required int newGroupBudgetMinor,
+    required Map<String, int> memberBudgetsMinor,
+    required int unjoinedSlotBudgetMinor,
+    required String budgetCurrency,
+  }) async {
+    final docRef = _trips.doc(tripId);
+    final snap = await docRef.get();
+    final data = snap.data();
+    if (snap.exists && data != null) {
+      final createdBy = (data['createdBy'] as String?) ?? '';
+      if (createdBy != ownerUid) {
+        throw StateError('Only the trip owner can edit the group budget.');
+      }
+    }
+    final cleanGroup = newGroupBudgetMinor < 0 ? 0 : newGroupBudgetMinor;
+    final cleanSlot = unjoinedSlotBudgetMinor < 0 ? 0 : unjoinedSlotBudgetMinor;
+    final cleanMembers = <String, int>{};
+    memberBudgetsMinor.forEach((k, v) {
+      cleanMembers[k] = v < 0 ? 0 : v;
+    });
+    final cleanCur = budgetCurrency.trim().toUpperCase();
+    await docRef.update({
+      'ledgerConfig.budgetMinor': cleanGroup,
+      'ledgerConfig.memberBudgetsMinor': cleanMembers,
+      'ledgerConfig.unjoinedSlotBudgetMinor': cleanSlot,
+      'userBudgetMinor': cleanGroup,
+      'budgetType': 'TOTAL_GROUP',
+      if (cleanCur.isNotEmpty) 'budgetCurrency': cleanCur,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  @override
+  Future<void> moveTripToTrash(String tripId, {String? ownerUid}) async {
+    final docRef = _trips.doc(tripId);
+    final snap = await docRef.get();
+    final data = snap.data();
+    if (!snap.exists || data == null) return;
+    final trip = Trip.fromMap(snap.id, data);
+
+    if (ownerUid != null && trip.createdBy != ownerUid) {
+      throw StateError('Only the trip owner can move this trip to trash.');
+    }
+
+    final resolvedOwnerUid = trip.createdBy;
+    final ownerMember = trip.members[resolvedOwnerUid] ??
+        TripMember(
+          uid: resolvedOwnerUid,
+          name: 'Owner',
+          initials: 'OW',
+          role: 'owner',
+        );
+
+    // Soft-delete to Owner's Plan Trash:
+    // - Remove all invited members from memberIds & members
+    // - Keep stops, budget, expenses, and versions intact
+    await docRef.update({
       'status': TripStatus.trashed.name,
+      'memberIds': [resolvedOwnerUid],
+      'members': {
+        resolvedOwnerUid: ownerMember.toMap(),
+      },
       'updatedAt': FieldValue.serverTimestamp(),
     });
   }
 
   @override
-  Future<void> restoreTripFromTrash(String tripId) async {
-    await _trips.doc(tripId).update({
-      'status': TripStatus.upcoming.name,
+  Future<void> restoreTripFromTrash(String tripId, {String? ownerUid}) async {
+    final docRef = _trips.doc(tripId);
+    final snap = await docRef.get();
+    final data = snap.data();
+    if (!snap.exists || data == null) return;
+    final trip = Trip.fromMap(snap.id, data);
+
+    if (ownerUid != null && trip.createdBy != ownerUid) {
+      throw StateError('Only the trip owner can restore a trashed trip.');
+    }
+
+    // Derive appropriate active/upcoming/completed status from trip dates;
+    // do NOT restore previously removed invited members.
+    final restoredStatus =
+        trip.copyWith(status: TripStatus.upcoming).effectiveStatus();
+
+    await docRef.update({
+      'status': restoredStatus.name,
       'updatedAt': FieldValue.serverTimestamp(),
     });
   }
 
   @override
-  Future<void> deleteTripPermanently(String tripId) async {
+  Future<void> deleteTripPermanently(String tripId, {String? ownerUid}) async {
+    final docRef = _trips.doc(tripId);
+    final snap = await docRef.get();
+    final data = snap.data();
+    if (snap.exists && data != null) {
+      final trip = Trip.fromMap(snap.id, data);
+      if (ownerUid != null && trip.createdBy != ownerUid) {
+        throw StateError('Only the trip owner can permanently delete this trip.');
+      }
+    }
+
     final stopsSnap = await _stops(tripId).get();
+    final versionsSnap = await _versions(tripId).get();
     final batch = _firestore.batch();
     for (final doc in stopsSnap.docs) {
       batch.delete(doc.reference);
     }
-    batch.delete(_trips.doc(tripId));
+    for (final doc in versionsSnap.docs) {
+      batch.delete(doc.reference);
+    }
+    batch.delete(docRef);
     await batch.commit();
   }
 
@@ -254,6 +538,8 @@ class FirestoreTripRepository implements TripRepository {
       address: stop.address,
       lat: stop.lat,
       lng: stop.lng,
+      imageUrl: stop.imageUrl,
+      pricing: stop.pricing,
       transitToNext: stop.transitToNext,
       updatedBy: stop.updatedBy,
     );
@@ -266,6 +552,53 @@ class FirestoreTripRepository implements TripRepository {
     });
     await batch.commit();
     return created;
+  }
+
+  @override
+  Future<List<TripStop>> batchAddStops(
+    String tripId,
+    List<TripStop> stops,
+  ) async {
+    if (stops.isEmpty) return const [];
+    final createdList = <TripStop>[];
+    // Chunk to stay safely within Firestore's WriteBatch and multi-doc rules evaluation limits.
+    const chunkSize = 15;
+    for (int i = 0; i < stops.length; i += chunkSize) {
+      final slice = stops.sublist(
+        i,
+        i + chunkSize > stops.length ? stops.length : i + chunkSize,
+      );
+      final batch = _firestore.batch();
+      for (final stop in slice) {
+        final stopRef = _stops(tripId).doc();
+        final created = TripStop(
+          id: stopRef.id,
+          dayIndex: stop.dayIndex,
+          orderRank: stop.orderRank,
+          title: stop.title,
+          category: stop.category,
+          startTime: stop.startTime,
+          endTime: stop.endTime,
+          statusBadge: stop.statusBadge,
+          note: stop.note,
+          address: stop.address,
+          lat: stop.lat,
+          lng: stop.lng,
+          imageUrl: stop.imageUrl,
+          pricing: stop.pricing,
+          transitToNext: stop.transitToNext,
+          updatedBy: stop.updatedBy,
+        );
+        batch.set(stopRef, created.toMap());
+        createdList.add(created);
+      }
+      batch.update(_trips.doc(tripId), {
+        'stopCount': FieldValue.increment(slice.length),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      await batch.commit();
+    }
+    return createdList;
   }
 
   @override
@@ -294,294 +627,358 @@ class FirestoreTripRepository implements TripRepository {
     });
     await batch.commit();
   }
-}
-
-/// Interactive in-memory Trip repository for Offline Demo Mode (full live CRUD & reorder).
-class OfflineDemoTripRepository implements TripRepository {
-  OfflineDemoTripRepository()
-      : _trips = List<Trip>.from(DemoFixtures.initialTrips()),
-        _stopsByTrip = DemoFixtures.initialStopsByTrip()
-            .map((k, v) => MapEntry(k, List<TripStop>.from(v))),
-        _folders = List<SavedFolder>.from(DemoFixtures.initialSavedFolders());
-
-  final List<Trip> _trips;
-  final Map<String, List<TripStop>> _stopsByTrip;
-  final List<SavedFolder> _folders;
-  final _tripsController = StreamController<void>.broadcast();
-  final _stopsController = StreamController<String>.broadcast();
-  int _idSeq = 100;
-
-  List<Trip> _activeTrips() =>
-      _trips.where((t) => t.status != TripStatus.trashed).toList()
-        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-
-  List<Trip> _trashedTrips() =>
-      _trips.where((t) => t.status == TripStatus.trashed).toList()
-        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-
-  List<TripStop> _sortedStops(String tripId) {
-    final list = List<TripStop>.from(_stopsByTrip[tripId] ?? const []);
-    list.sort((a, b) {
-      final d = a.dayIndex.compareTo(b.dayIndex);
-      if (d != 0) return d;
-      return a.orderRank.compareTo(b.orderRank);
-    });
-    return list;
-  }
-
-  void _emitTrips() => _tripsController.add(null);
-  void _emitStops(String tripId) => _stopsController.add(tripId);
 
   @override
-  Stream<List<Trip>> watchTrips(String uid) async* {
-    yield _activeTrips();
-    await for (final _ in _tripsController.stream) {
-      yield _activeTrips();
-    }
-  }
-
-  @override
-  Stream<List<Trip>> watchTrashedTrips(String uid) async* {
-    yield _trashedTrips();
-    await for (final _ in _tripsController.stream) {
-      yield _trashedTrips();
-    }
-  }
-
-  @override
-  Stream<Trip?> watchTrip(String tripId) async* {
-    Trip? findTrip() {
-      for (final t in _trips) {
-        if (t.id == tripId) return t;
-      }
-      return null;
-    }
-
-    yield findTrip();
-    await for (final _ in _tripsController.stream) {
-      yield findTrip();
-    }
-  }
-
-  @override
-  Stream<List<TripStop>> watchStops(String tripId) async* {
-    yield _sortedStops(tripId);
-    await for (final changedId in _stopsController.stream) {
-      if (changedId == tripId) {
-        yield _sortedStops(tripId);
-      }
-    }
-  }
-
-  @override
-  Stream<List<SavedFolder>> watchSavedFolders(String uid) async* {
-    yield List<SavedFolder>.unmodifiable(_folders);
-  }
-
-  @override
-  Future<Trip> createTrip({
-    required String uid,
-    required String ownerName,
-    required String ownerInitials,
-    required String title,
-    required String destinationCity,
-    TravelDateMode travelDateMode = TravelDateMode.specificDates,
-    DateTime? startDate,
-    DateTime? endDate,
-    int? tripDuration,
-    String? preferredTravelPeriod,
-    int? groupSize,
-    String? budgetType,
-    String? budgetCurrency,
-    int? userBudgetMinor,
-    String destinationCountry = '',
-    double destinationLat = 0,
-    double destinationLng = 0,
-    bool createdWithAI = false,
-    String baseCurrency = 'SGD',
-    int budgetMinor = 0,
+  Future<void> batchCommitItineraryEdits({
+    required String tripId,
+    required List<TripStop> updatedStops,
+    required List<String> deletedStopIds,
   }) async {
-    _idSeq += 1;
-    final isFlexible = travelDateMode == TravelDateMode.flexibleDuration ||
-        startDate == null ||
-        endDate == null;
-    final trip = Trip(
-      id: 'demo-trip-$_idSeq',
-      title: title.trim(),
-      destination: TripDestination(
-        city: destinationCity.trim(),
-        country: destinationCountry.trim(),
-        lat: destinationLat,
-        lng: destinationLng,
-      ),
-      travelDateMode: isFlexible
-          ? TravelDateMode.flexibleDuration
-          : TravelDateMode.specificDates,
-      startDate: isFlexible ? null : startDate,
-      endDate: isFlexible ? null : endDate,
-      tripDuration: tripDuration ??
-          (!isFlexible
-              ? (endDate.difference(startDate).inDays + 1).clamp(1, 30)
-              : 1),
-      preferredTravelPeriod: preferredTravelPeriod,
-      groupSize: groupSize,
-      budgetType: budgetType,
-      budgetCurrency: budgetCurrency,
-      userBudgetMinor: userBudgetMinor,
-      status: TripStatus.upcoming,
-      createdBy: uid,
-      createdWithAI: createdWithAI,
-      memberIds: [uid],
-      members: {
-        uid: TripMember(
-          uid: uid,
-          name: ownerName,
-          initials: ownerInitials,
-          role: 'owner',
-        ),
-      },
-      ledgerConfig: TripLedgerConfig(
-        baseCurrency: baseCurrency,
-        budgetMinor: budgetMinor,
-      ),
-      stopCount: 0,
-      totalSpentMinor: 0,
-      updatedAt: DateTime.now(),
+    final batch = _firestore.batch();
+    for (final stop in updatedStops) {
+      batch.set(_stops(tripId).doc(stop.id), stop.toMap(), SetOptions(merge: true));
+    }
+    for (final stopId in deletedStopIds) {
+      batch.delete(_stops(tripId).doc(stopId));
+    }
+    final tripUpdate = <String, dynamic>{
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
+    if (deletedStopIds.isNotEmpty) {
+      tripUpdate['stopCount'] = FieldValue.increment(-deletedStopIds.length);
+    }
+    batch.update(_trips.doc(tripId), tripUpdate);
+    await batch.commit();
+  }
+
+  static const int _maxStoredVersions = 10;
+  static const Duration _mergeWindow = Duration(minutes: 5);
+
+  @override
+  Future<void> recordAutoVersion({
+    required Trip trip,
+    required List<TripStop> stops,
+    Trip? beforeTrip,
+    List<TripStop>? beforeStops,
+    required String summary,
+    required String savedByUid,
+    required String savedByName,
+    String? savedByInitials,
+    String? savedByPhotoUrl,
+    bool forceNew = false,
+    DateTime? now,
+  }) async {
+    final timestamp = now ?? DateTime.now();
+    final cleanSummary =
+        summary.trim().isEmpty ? 'Updated itinerary' : summary.trim();
+    final afterFingerprint = TripVersionSnapshot.computeFingerprint(
+      title: trip.title,
+      travelDateMode: trip.travelDateMode,
+      startDate: trip.startDate,
+      endDate: trip.endDate,
+      tripDuration: trip.totalDays,
+      coverPhotoUrl: trip.coverPhotoUrl,
+      stops: stops,
     );
-    _trips.insert(0, trip);
-    _stopsByTrip[trip.id] = [];
-    _emitTrips();
-    return trip;
-  }
 
-  @override
-  Future<void> updateTrip(Trip trip) async {
-    final idx = _trips.indexWhere((t) => t.id == trip.id);
-    if (idx != -1) {
-      _trips[idx] = trip.copyWith(updatedAt: DateTime.now());
-      _emitTrips();
-    }
-  }
-
-  @override
-  Future<void> updateTripBudget(String tripId, int budgetMinor) async {
-    final idx = _trips.indexWhere((t) => t.id == tripId);
-    if (idx != -1) {
-      final current = _trips[idx];
-      _trips[idx] = current.copyWith(
-        ledgerConfig: current.ledgerConfig.copyWith(
-          budgetMinor: budgetMinor < 0 ? 0 : budgetMinor,
-        ),
-        updatedAt: DateTime.now(),
-      );
-      _emitTrips();
-    }
-  }
-
-  @override
-  Future<void> moveTripToTrash(String tripId) async {
-    final idx = _trips.indexWhere((t) => t.id == tripId);
-    if (idx != -1) {
-      _trips[idx] = _trips[idx].copyWith(
-        status: TripStatus.trashed,
-        updatedAt: DateTime.now(),
-      );
-      _emitTrips();
-    }
-  }
-
-  @override
-  Future<void> restoreTripFromTrash(String tripId) async {
-    final idx = _trips.indexWhere((t) => t.id == tripId);
-    if (idx != -1) {
-      _trips[idx] = _trips[idx].copyWith(
-        status: TripStatus.upcoming,
-        updatedAt: DateTime.now(),
-      );
-      _emitTrips();
-    }
-  }
-
-  @override
-  Future<void> deleteTripPermanently(String tripId) async {
-    _trips.removeWhere((t) => t.id == tripId);
-    _stopsByTrip.remove(tripId);
-    _emitTrips();
-  }
-
-  @override
-  Future<TripStop> addStop(String tripId, TripStop stop) async {
-    _idSeq += 1;
-    final created = TripStop(
-      id: 'demo-stop-$_idSeq',
-      dayIndex: stop.dayIndex,
-      orderRank: stop.orderRank,
-      title: stop.title,
-      category: stop.category,
-      startTime: stop.startTime,
-      endTime: stop.endTime,
-      statusBadge: stop.statusBadge,
-      note: stop.note,
-      address: stop.address,
-      lat: stop.lat,
-      lng: stop.lng,
-      transitToNext: stop.transitToNext,
-      updatedBy: stop.updatedBy,
+    final snapshotTrip = beforeTrip ?? trip;
+    final snapshotStops = beforeStops ?? stops;
+    final snapshotFingerprint = TripVersionSnapshot.computeFingerprint(
+      title: snapshotTrip.title,
+      travelDateMode: snapshotTrip.travelDateMode,
+      startDate: snapshotTrip.startDate,
+      endDate: snapshotTrip.endDate,
+      tripDuration: snapshotTrip.totalDays,
+      coverPhotoUrl: snapshotTrip.coverPhotoUrl,
+      stops: snapshotStops,
     );
-    final list = _stopsByTrip.putIfAbsent(tripId, () => []);
-    list.add(created);
 
-    final idx = _trips.indexWhere((t) => t.id == tripId);
-    if (idx != -1) {
-      _trips[idx] = _trips[idx].copyWith(
-        stopCount: list.length,
-        updatedAt: DateTime.now(),
+    // If caller supplied pre-edit state and nothing actually changed, skip!
+    if (!forceNew &&
+        beforeTrip != null &&
+        beforeStops != null &&
+        snapshotFingerprint == afterFingerprint) {
+      return;
+    }
+
+    final existingSnap = await _versions(trip.id)
+        .orderBy('createdAt', descending: true)
+        .get();
+    final existingDocs = existingSnap.docs;
+
+    if (existingDocs.isNotEmpty) {
+      final latestDoc = existingDocs.first;
+      final latest = TripVersionSnapshot.fromMap(
+        latestDoc.id,
+        trip.id,
+        latestDoc.data(),
       );
-      _emitTrips();
+
+      // Skip creating a duplicate version when live content did not change
+      if (!forceNew && latest.latestAppliedFingerprint == afterFingerprint) {
+        return;
+      }
+
+      // Merge rapid edits by the SAME user strictly within 5 minutes of the
+      // batch's fixed windowStartAt (never sliding infinitely, never triggered
+      // by hitting the 10-version cap, never across different users!).
+      final withinWindow =
+          timestamp.difference(latest.windowStartAt).abs() < _mergeWindow;
+      final incomingIsMilestone =
+          cleanSummary.toLowerCase() == 'created the trip' ||
+              cleanSummary.toLowerCase() == 'restored a previous version' ||
+              cleanSummary.toLowerCase() == 'saved before version restore' ||
+              cleanSummary.toLowerCase().startsWith('updated itinerary through ask ai');
+      if (!forceNew &&
+          !latest.isMilestone &&
+          !incomingIsMilestone &&
+          savedByUid.trim().isNotEmpty &&
+          latest.savedByUid.trim() == savedByUid.trim() &&
+          withinWindow) {
+        final mergedSummary = TripVersionSnapshot.mergeSummaries(
+          latest.label,
+          cleanSummary,
+        );
+        final mergedSnapshot = TripVersionSnapshot(
+          id: latest.id,
+          tripId: trip.id,
+          label: mergedSummary,
+          savedByUid: savedByUid,
+          savedByName: savedByName,
+          savedByInitials: savedByInitials ?? latest.initials,
+          savedByPhotoUrl: savedByPhotoUrl ?? latest.savedByPhotoUrl,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          windowStartAt: latest.windowStartAt,
+          // Keep original pre-merge snapshot intact so preview/restore sees prior state
+          title: latest.title,
+          travelDateMode: latest.travelDateMode,
+          startDate: latest.startDate,
+          endDate: latest.endDate,
+          tripDuration: latest.tripDuration,
+          coverPhotoUrl: latest.coverPhotoUrl,
+          stops: latest.stops,
+          changeFingerprint: latest.changeFingerprint,
+          latestAppliedFingerprint: afterFingerprint,
+        );
+        try {
+          await latestDoc.reference.set(mergedSnapshot.toMap());
+          return;
+        } catch (_) {
+          // Fall through to create a fresh version doc so edits are never lost.
+        }
+      }
     }
-    _emitStops(tripId);
-    return created;
+
+    final docRef = _versions(trip.id).doc();
+    final snapshot = TripVersionSnapshot(
+      id: docRef.id,
+      tripId: trip.id,
+      label: cleanSummary,
+      savedByUid: savedByUid,
+      savedByName: savedByName,
+      savedByInitials: savedByInitials ?? '',
+      savedByPhotoUrl: savedByPhotoUrl,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      windowStartAt: timestamp,
+      title: snapshotTrip.title,
+      travelDateMode: snapshotTrip.travelDateMode,
+      startDate: snapshotTrip.startDate,
+      endDate: snapshotTrip.endDate,
+      tripDuration: snapshotTrip.totalDays,
+      coverPhotoUrl: snapshotTrip.coverPhotoUrl,
+      stops: snapshotStops,
+      changeFingerprint: snapshotFingerprint,
+      latestAppliedFingerprint: afterFingerprint,
+    );
+
+    // Rolling 10-version FIFO retention: atomically insert newest version at top
+    // and remove any oldest versions beyond 10 (11th, 12th, ...).
+    final writeBatch = _firestore.batch();
+    writeBatch.set(docRef, snapshot.toMap());
+    if (existingDocs.length >= _maxStoredVersions) {
+      for (final stale in existingDocs.skip(_maxStoredVersions - 1)) {
+        writeBatch.delete(stale.reference);
+      }
+    }
+    try {
+      await writeBatch.commit();
+    } catch (_) {
+      // Fallback: still persist the newest version if batch prune fails.
+      await docRef.set(snapshot.toMap());
+    }
   }
 
   @override
-  Future<void> updateStop(String tripId, TripStop stop) async {
-    final list = _stopsByTrip[tripId];
-    if (list == null) return;
-    final idx = list.indexWhere((s) => s.id == stop.id);
-    if (idx != -1) {
-      list[idx] = stop;
-      _emitStops(tripId);
-    }
+  Future<void> saveVersionSnapshot({
+    required Trip trip,
+    required List<TripStop> stops,
+    required String label,
+    required String savedByUid,
+    required String savedByName,
+  }) async {
+    await recordAutoVersion(
+      trip: trip,
+      stops: stops,
+      summary: label,
+      savedByUid: savedByUid,
+      savedByName: savedByName,
+    );
   }
 
   @override
-  Future<void> reorderStop(
-    String tripId,
-    String stopId,
-    double newOrderRank,
-  ) async {
-    final list = _stopsByTrip[tripId];
-    if (list == null) return;
-    final idx = list.indexWhere((s) => s.id == stopId);
-    if (idx != -1) {
-      list[idx] = list[idx].copyWith(orderRank: newOrderRank);
-      _emitStops(tripId);
+  Future<void> restoreVersionSnapshot({
+    required Trip currentTrip,
+    required List<TripStop> currentStops,
+    required TripVersionSnapshot version,
+    required String restoredByUid,
+    required String restoredByName,
+    String? restoredByInitials,
+    String? restoredByPhotoUrl,
+  }) async {
+    if (currentTrip.createdBy != restoredByUid) {
+      throw StateError('Only the trip owner can restore a previous version.');
     }
-  }
 
-  @override
-  Future<void> deleteStop(String tripId, String stopId) async {
-    final list = _stopsByTrip[tripId];
-    if (list == null) return;
-    list.removeWhere((s) => s.id == stopId);
-    final idx = _trips.indexWhere((t) => t.id == tripId);
-    if (idx != -1) {
-      _trips[idx] = _trips[idx].copyWith(
-        stopCount: list.length,
-        updatedAt: DateTime.now(),
+    final now = DateTime.now();
+
+    // 1. Save current live state first to prevent accidental data loss (never nested!)
+    await recordAutoVersion(
+      trip: currentTrip,
+      stops: currentStops,
+      summary: 'Saved before version restore',
+      savedByUid: restoredByUid,
+      savedByName: restoredByName,
+      savedByInitials: restoredByInitials,
+      savedByPhotoUrl: restoredByPhotoUrl,
+      forceNew: true,
+      now: now,
+    );
+
+    // 2. Restore ONLY itinerary & plan snapshot fields — NEVER overwrite expenses,
+    //    members, memberIds, ledgerConfig, or invite links!
+    final existingSnap = await _stops(currentTrip.id).get();
+    final batch = _firestore.batch();
+    for (final doc in existingSnap.docs) {
+      batch.delete(doc.reference);
+    }
+    for (final stop in version.stops) {
+      final ref = _stops(currentTrip.id).doc(
+        stop.id.isNotEmpty ? stop.id : null,
       );
-      _emitTrips();
+      batch.set(ref, stop.toMap());
     }
-    _emitStops(tripId);
+
+    final restoredTrip = currentTrip.copyWith(
+      title: version.title,
+      travelDateMode: version.travelDateMode,
+      startDate: version.startDate,
+      endDate: version.endDate,
+      clearDates: version.travelDateMode == TravelDateMode.flexibleDuration ||
+          version.startDate == null ||
+          version.endDate == null,
+      tripDuration: version.tripDuration,
+      coverPhotoUrl: version.coverPhotoUrl,
+      clearCoverPhoto: version.coverPhotoUrl == null,
+      stopCount: version.stops.length,
+      updatedAt: now.add(const Duration(milliseconds: 20)),
+    );
+    batch.update(_trips.doc(currentTrip.id), restoredTrip.toMap());
+    await batch.commit();
+
+    // 3. Record clean restore entry at top of Version History
+    await recordAutoVersion(
+      trip: restoredTrip,
+      stops: version.stops,
+      summary: 'Restored a previous version',
+      savedByUid: restoredByUid,
+      savedByName: restoredByName,
+      savedByInitials: restoredByInitials,
+      savedByPhotoUrl: restoredByPhotoUrl,
+      forceNew: true,
+      now: now.add(const Duration(milliseconds: 50)),
+    );
+  }
+
+  @override
+  Future<void> syncMemberProfileAcrossTrips({
+    required String uid,
+    required String name,
+    required String initials,
+    String? photoUrl,
+  }) async {
+    try {
+      // Sync across BOTH owned and collaborative trips where the user is a member.
+      final snap = await _trips.where('memberIds', arrayContains: uid).get();
+      if (snap.docs.isEmpty) return;
+      for (final doc in snap.docs) {
+        try {
+          final trip = Trip.fromMap(doc.id, doc.data());
+          final existing = trip.members[uid];
+          if (existing == null) continue;
+          final updatedMembers = Map<String, TripMember>.from(trip.members);
+          updatedMembers[uid] = TripMember(
+            uid: uid,
+            name: name,
+            initials: initials,
+            role: existing.role,
+            photoUrl: photoUrl,
+          );
+          await doc.reference.update({
+            'members': updatedMembers.map((k, v) => MapEntry(k, v.toMap())),
+          });
+        } catch (_) {
+          // Isolate per-trip failure so other trips still sync cleanly.
+        }
+      }
+    } catch (_) {
+      // Best-effort profile avatar propagation across trips.
+    }
+  }
+
+  @override
+  Future<void> updateTripMemberRole({
+    required String tripId,
+    required String memberUid,
+    required String role,
+  }) async {
+    final normalizedRole = role.trim().toLowerCase() == 'viewer'
+        ? 'viewer'
+        : 'editor';
+    final docRef = _trips.doc(tripId);
+    await _firestore.runTransaction((tx) async {
+      final snap = await tx.get(docRef);
+      final data = snap.data();
+      if (!snap.exists || data == null) return;
+      final trip = Trip.fromMap(snap.id, data);
+      final existing = trip.members[memberUid];
+      if (existing == null || memberUid == trip.createdBy) return;
+
+      final updatedMembers = Map<String, TripMember>.from(trip.members);
+      updatedMembers[memberUid] = TripMember(
+        uid: existing.uid,
+        name: existing.name,
+        initials: existing.initials,
+        role: normalizedRole,
+        photoUrl: existing.photoUrl,
+      );
+      tx.update(docRef, {
+        'members': updatedMembers.map((k, v) => MapEntry(k, v.toMap())),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    });
+  }
+
+  @override
+  Future<void> removeTripMember({
+    required String tripId,
+    required String memberUid,
+  }) async {
+    await _trips.doc(tripId).update({
+      'memberIds': FieldValue.arrayRemove([memberUid]),
+      'members.$memberUid': FieldValue.delete(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
   }
 }

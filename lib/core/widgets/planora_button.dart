@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../theme/planora_colors.dart';
 import '../theme/planora_tokens.dart';
 import '../theme/planora_typography.dart';
+import 'animated_navigation_arrow.dart';
+import 'loading_button.dart';
 
 enum PlanoraButtonVariant { primary, accent, softAccent, secondary, ghost }
 
@@ -15,6 +17,9 @@ class PlanoraButton extends StatelessWidget {
     this.variant = PlanoraButtonVariant.primary,
     this.icon,
     this.isLoading = false,
+    this.isSuccess = false,
+    this.loadingLabel,
+    this.successLabel,
     this.isSelected = false,
     this.hasError = false,
     this.fullWidth = false,
@@ -26,6 +31,9 @@ class PlanoraButton extends StatelessWidget {
   final PlanoraButtonVariant variant;
   final IconData? icon;
   final bool isLoading;
+  final bool isSuccess;
+  final String? loadingLabel;
+  final String? successLabel;
   final bool isSelected;
   final bool hasError;
   final bool fullWidth;
@@ -33,7 +41,33 @@ class PlanoraButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isDisabled = onPressed == null || isLoading;
+    // Delegate async-capable buttons (those using loading/success states or
+    // explicit loading/success labels) to the unified [LoadingButton] transition.
+    if (isLoading ||
+        isSuccess ||
+        loadingLabel != null ||
+        successLabel != null) {
+      final state = isLoading
+          ? LoadingButtonState.loading
+          : (isSuccess
+              ? LoadingButtonState.success
+              : LoadingButtonState.idle);
+      return LoadingButton(
+        label: label,
+        onPressed: onPressed,
+        state: state,
+        loadingLabel: loadingLabel,
+        successLabel: successLabel,
+        variant: variant,
+        icon: icon,
+        isSelected: isSelected,
+        hasError: hasError,
+        fullWidth: fullWidth,
+        compact: compact,
+      );
+    }
+
+    final isDisabled = onPressed == null;
 
     Color bg;
     Color fg;
@@ -60,14 +94,21 @@ class PlanoraButton extends StatelessWidget {
           fg = PlanoraColors.accentInk;
           border = PlanoraColors.accentBorder;
         case PlanoraButtonVariant.secondary:
-          bg = PlanoraColors.surfaceSecondary;
+          bg = PlanoraColors.surface;
           fg = PlanoraColors.inkPrimary;
           border = PlanoraColors.borderStrong;
         case PlanoraButtonVariant.ghost:
           bg = Colors.transparent;
-          fg = PlanoraColors.inkPrimary;
+          fg = PlanoraColors.accentInk;
       }
     }
+
+    final radius = compact ? PlanoraRadii.mdBorder : PlanoraRadii.pillBorder;
+
+    final hasNavArrow =
+        !isLoading &&
+        icon != null &&
+        AnimatedNavigationArrow.isNavigationForwardIcon(icon!);
 
     final buttonContent = Row(
       mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
@@ -83,7 +124,7 @@ class PlanoraButton extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-        ] else if (icon != null) ...[
+        ] else if (icon != null && !hasNavArrow) ...[
           Icon(icon, size: compact ? 15 : 17, color: fg),
           const SizedBox(width: 7),
         ],
@@ -94,24 +135,34 @@ class PlanoraButton extends StatelessWidget {
             maxLines: 1,
             style: PlanoraTypography.labelLarge.copyWith(
               color: fg,
-              fontSize: compact ? 12.5 : 13.5,
+              fontSize: compact ? 12.5 : 14,
             ),
           ),
         ),
+        if (hasNavArrow) ...[
+          const SizedBox(width: 6),
+          AnimatedNavigationArrow(
+            icon: icon!,
+            size: compact ? 15 : 17,
+            color: fg,
+            slideDistance: 4.5,
+            enabled: !isDisabled,
+          ),
+        ],
       ],
     );
 
-    return Opacity(
-      opacity: isDisabled && !isLoading ? 0.45 : 1.0,
+    final button = Opacity(
+      opacity: isDisabled && !isLoading ? 0.48 : 1.0,
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          minHeight: compact ? 38 : 44,
+          minHeight: compact ? 38 : 48,
           minWidth: fullWidth ? double.infinity : 0,
         ),
         child: Material(
           color: bg,
           shape: RoundedRectangleBorder(
-            borderRadius: PlanoraRadii.mdBorder,
+            borderRadius: radius,
             side: border == Colors.transparent
                 ? BorderSide.none
                 : BorderSide(
@@ -123,17 +174,23 @@ class PlanoraButton extends StatelessWidget {
           ),
           child: InkWell(
             onTap: isDisabled ? null : onPressed,
-            borderRadius: PlanoraRadii.mdBorder,
+            borderRadius: radius,
             child: Padding(
               padding: EdgeInsets.symmetric(
-                horizontal: compact ? 12 : 16,
-                vertical: compact ? 8 : 11,
+                horizontal: compact ? 14 : 20,
+                vertical: compact ? 8 : 12,
               ),
               child: buttonContent,
             ),
           ),
         ),
       ),
+    );
+
+    if (!hasNavArrow) return button;
+    return NavigationArrowInteraction(
+      enabled: !isDisabled,
+      child: button,
     );
   }
 }

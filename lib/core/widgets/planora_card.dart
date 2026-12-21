@@ -1,6 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../theme/planora_colors.dart';
 import '../theme/planora_tokens.dart';
+import 'animated_navigation_arrow.dart';
 
 /// Base warm paper card implementing Structure A hairline framing & Palette B depth.
 class PlanoraCard extends StatelessWidget {
@@ -43,10 +44,13 @@ class PlanoraCard extends StatelessWidget {
         color: Colors.transparent,
         borderRadius: PlanoraRadii.cardBorder,
         child: onTap != null
-            ? InkWell(
-                onTap: onTap,
-                borderRadius: PlanoraRadii.cardBorder,
-                child: Padding(padding: padding, child: child),
+            ? NavigationArrowInteraction(
+                enabled: true,
+                child: InkWell(
+                  onTap: onTap,
+                  borderRadius: PlanoraRadii.cardBorder,
+                  child: Padding(padding: padding, child: child),
+                ),
               )
             : Padding(padding: padding, child: child),
       ),

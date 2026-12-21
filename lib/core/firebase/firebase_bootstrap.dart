@@ -75,7 +75,7 @@ class FirebaseBootstrap {
     } catch (e) {
       _initialized = false;
       _statusMessage =
-          'Firebase initialization failed. Use Offline Demo Mode or check your network connection.';
+          'Firebase initialization failed. Please check your network connection and restart the app.';
       debugPrint('[Planora FirebaseBootstrap] Skipped live init: $e');
       return false;
     }

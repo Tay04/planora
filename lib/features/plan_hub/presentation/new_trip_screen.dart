@@ -1,14 +1,18 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
+import '../../../core/widgets/loading_button.dart';
+import '../../../core/widgets/planora_button.dart';
+import '../../../core/widgets/planora_duration_picker.dart';
 import '../../itinerary/data/geo_weather_repository.dart';
 import '../domain/trip_models.dart';
 
@@ -31,52 +35,6 @@ class _SelectedDestination {
   final String subtitle;
   final double lat;
   final double lng;
-}
-
-/// Result returned by the "How long would you like to stay?" picker.
-class _DurationSelection {
-  const _DurationSelection.specific({
-    required DateTime this.startDate,
-    required DateTime this.endDate,
-  })  : mode = TravelDateMode.specificDates,
-        flexibleDays = null;
-
-  const _DurationSelection.flexible({
-    required int days,
-  })  : mode = TravelDateMode.flexibleDuration,
-        startDate = null,
-        endDate = null,
-        flexibleDays = days;
-
-  final TravelDateMode mode;
-  final DateTime? startDate;
-  final DateTime? endDate;
-  final int? flexibleDays;
-
-  int get totalDays {
-    if (mode == TravelDateMode.flexibleDuration) {
-      return (flexibleDays ?? 1).clamp(1, 30);
-    }
-    if (startDate != null && endDate != null) {
-      return (endDate!.difference(startDate!).inDays + 1).clamp(1, 30);
-    }
-    return 1;
-  }
-
-  String get displayLabel {
-    if (mode == TravelDateMode.flexibleDuration) {
-      final d = totalDays;
-      return d == 1 ? '1 day' : '$d days';
-    }
-    final fmt = DateFormat('MMM d E');
-    if (startDate != null && endDate != null) {
-      if (DateUtils.isSameDay(startDate, endDate)) {
-        return '${fmt.format(startDate!)} · 1 day';
-      }
-      return '${fmt.format(startDate!)} – ${fmt.format(endDate!)}';
-    }
-    return 'Start Date – End Date';
-  }
 }
 
 /// Curated fallback destination catalog so destination autocomplete works
@@ -291,11 +249,12 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
   final FocusNode _searchFocus = FocusNode();
 
   final List<_SelectedDestination> _destinations = [];
-  _DurationSelection? _duration;
+  PlanoraDurationSelection? _duration;
 
   List<_SelectedDestination> _suggestions = const [];
   bool _isSearching = false;
   bool _isCreating = false;
+  bool _createdSuccess = false;
   String? _validationBanner;
   Timer? _debounce;
 
@@ -449,28 +408,30 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
     final isCompact = context.isCompact;
     final current = _duration;
 
-    final _DurationSelection? result;
+    final PlanoraDurationSelection? result;
     if (isCompact) {
-      result = await showModalBottomSheet<_DurationSelection>(
+      result = await showModalBottomSheet<PlanoraDurationSelection>(
         context: context,
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
-        builder: (ctx) => _DurationPickerSheet(
+        builder: (ctx) => PlanoraDurationPicker(
           initialSelection: current,
-          isDialog: false,
+          presentation: PlanoraDurationPickerPresentation.bottomSheet,
+          onConfirm: (selection) => Navigator.of(ctx).pop(selection),
         ),
       );
     } else {
-      result = await showDialog<_DurationSelection>(
+      result = await showDialog<PlanoraDurationSelection>(
         context: context,
         builder: (ctx) => Dialog(
           backgroundColor: Colors.transparent,
           insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 480, maxHeight: 680),
-            child: _DurationPickerSheet(
+            child: PlanoraDurationPicker(
               initialSelection: current,
-              isDialog: true,
+              presentation: PlanoraDurationPickerPresentation.dialog,
+              onConfirm: (selection) => Navigator.of(ctx).pop(selection),
             ),
           ),
         ),
@@ -534,16 +495,14 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
   }
 
   String _buildAutoTripTitle() {
-    final cityNames = _destinations.map((d) => d.city).toList();
-    final placeSummary = cityNames.length == 1
-        ? cityNames.first
-        : (cityNames.length == 2
-            ? '${cityNames[0]} & ${cityNames[1]}'
-            : '${cityNames.first} + ${cityNames.length - 1} More');
-    final dur = _duration;
-    if (dur == null) return '$placeSummary Trip';
-    final days = dur.totalDays;
-    return days == 1 ? '$placeSummary Day Trip' : '$placeSummary $days-Day Trip';
+    final names = _destinations
+        .map((d) => d.city.trim().isNotEmpty ? d.city.trim() : d.country.trim())
+        .where((n) => n.isNotEmpty)
+        .toList();
+    if (names.isEmpty) return 'New Trip';
+    if (names.length == 1) return names.first;
+    if (names.length == 2) return '${names[0]} & ${names[1]}';
+    return '${names.first} + ${names.length - 1} More';
   }
 
   void _handlePlanWithAi() {
@@ -593,6 +552,7 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
 
     setState(() {
       _isCreating = true;
+      _createdSuccess = false;
       _validationBanner = null;
     });
 
@@ -621,6 +581,12 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
           );
 
       if (!mounted) return;
+      setState(() {
+        _isCreating = false;
+        _createdSuccess = true;
+      });
+      await showBriefButtonSuccessBeat(context);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Created "${created.title}"')),
       );
@@ -629,6 +595,7 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
       if (!mounted) return;
       setState(() {
         _isCreating = false;
+        _createdSuccess = false;
         _validationBanner = 'Could not create trip right now: $e';
       });
     }
@@ -684,6 +651,20 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        // ── Create Trip Hero Illustration Banner ──
+                        ClipRRect(
+                          borderRadius: PlanoraRadii.cardBorder,
+                          child: SizedBox(
+                            width: double.infinity,
+                            height: isDesktop ? 132 : 112,
+                            child: Image.asset(
+                              PlanoraAssets.heroCreateTrip,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+
                         // ── Section 1: Where would you like to go? ──
                         Text(
                           'Where would you like to go?',
@@ -733,10 +714,10 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
                                           vertical: 7,
                                         ),
                                         decoration: BoxDecoration(
-                                          color: PlanoraColors.surfaceSecondary,
+                                          color: PlanoraColors.accentSoft,
                                           borderRadius: PlanoraRadii.pillBorder,
                                           border: Border.all(
-                                            color: PlanoraColors.border,
+                                            color: PlanoraColors.accentBorder,
                                           ),
                                         ),
                                         child: Row(
@@ -751,7 +732,7 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
                                                     .copyWith(
                                                   fontSize: 13,
                                                   color:
-                                                      PlanoraColors.inkPrimary,
+                                                      PlanoraColors.accentInk,
                                                 ),
                                               ),
                                             ),
@@ -1094,10 +1075,10 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
                           child: SizedBox(
                             height: 50,
                             child: Material(
-                              color: PlanoraColors.surface,
+                              color: PlanoraColors.accentSoft,
                               shape: const StadiumBorder(
                                 side: BorderSide(
-                                  color: PlanoraColors.borderStrong,
+                                  color: PlanoraColors.accentBorder,
                                 ),
                               ),
                               elevation: 0,
@@ -1126,7 +1107,7 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
                                           style: PlanoraTypography.labelLarge
                                               .copyWith(
                                             fontSize: 14,
-                                            color: PlanoraColors.inkPrimary,
+                                            color: PlanoraColors.accentInk,
                                           ),
                                         ),
                                       ),
@@ -1141,53 +1122,20 @@ class _NewTripScreenState extends ConsumerState<NewTripScreen> {
 
                         // Right Pill Button: Confirm & Create
                         Expanded(
-                          child: SizedBox(
+                          child: LoadingButton(
+                            key: const ValueKey('confirm-create-trip-btn'),
+                            label: 'Confirm & Create',
+                            loadingLabel: 'Creating...',
+                            successLabel: 'Created!',
+                            variant: PlanoraButtonVariant.primary,
+                            fullWidth: true,
                             height: 50,
-                            child: Material(
-                              color: PlanoraColors.ctaDark,
-                              shape: const StadiumBorder(),
-                              child: InkWell(
-                                key: const ValueKey('confirm-create-trip-btn'),
-                                customBorder: const StadiumBorder(),
-                                onTap:
-                                    _isCreating ? null : _handleConfirmCreate,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      if (_isCreating) ...[
-                                        const SizedBox(
-                                          width: 16,
-                                          height: 16,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: PlanoraColors.ctaDarkInk,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                      ],
-                                      Flexible(
-                                        child: Text(
-                                          _isCreating
-                                              ? 'Creating...'
-                                              : 'Confirm & Create',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: PlanoraTypography.labelLarge
-                                              .copyWith(
-                                            fontSize: 14,
-                                            color: PlanoraColors.ctaDarkInk,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
+                            state: _isCreating
+                                ? LoadingButtonState.loading
+                                : (_createdSuccess
+                                    ? LoadingButtonState.success
+                                    : LoadingButtonState.idle),
+                            onPressed: _handleConfirmCreate,
                           ),
                         ),
                       ],
@@ -1294,6 +1242,20 @@ class _DestinationResultsList extends StatelessWidget {
                     ),
                     child: Row(
                       children: [
+                        Container(
+                          width: 34,
+                          height: 34,
+                          padding: const EdgeInsets.all(6),
+                          decoration: const BoxDecoration(
+                            color: PlanoraColors.accentSoft,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Image.asset(
+                            PlanoraAssets.icDestination,
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1319,7 +1281,7 @@ class _DestinationResultsList extends StatelessWidget {
                         const Icon(
                           LucideIcons.plus,
                           size: 18,
-                          color: PlanoraColors.inkSecondary,
+                          color: PlanoraColors.accent,
                         ),
                       ],
                     ),
@@ -1383,712 +1345,6 @@ class _DestinationResultsList extends StatelessWidget {
           ],
         ],
       ),
-    );
-  }
-}
-
-/// Modal sheet / dialog for selecting Specific Dates (multi-month calendar)
-/// or Flexible Days (1-30 day wheel picker) toggled by the top-right pill switch.
-class _DurationPickerSheet extends StatefulWidget {
-  const _DurationPickerSheet({
-    required this.initialSelection,
-    required this.isDialog,
-  });
-
-  final _DurationSelection? initialSelection;
-  final bool isDialog;
-
-  @override
-  State<_DurationPickerSheet> createState() => _DurationPickerSheetState();
-}
-
-class _DurationPickerSheetState extends State<_DurationPickerSheet> {
-  late bool _isFlexible;
-  DateTime? _startDate;
-  DateTime? _endDate;
-  late int _flexibleDays;
-  String? _rangeError;
-
-  late final FixedExtentScrollController _wheelCtrl;
-  late final DateTime _today;
-  late final List<DateTime> _months;
-
-  @override
-  void initState() {
-    super.initState();
-    final now = DateTime.now();
-    _today = DateTime(now.year, now.month, now.day);
-    _months = List.generate(
-      12,
-      (i) => DateTime(_today.year, _today.month + i, 1),
-    );
-
-    final init = widget.initialSelection;
-    _isFlexible = init?.mode == TravelDateMode.flexibleDuration;
-    _startDate = init?.startDate;
-    _endDate = init?.endDate;
-    _flexibleDays = (init?.flexibleDays ?? 5).clamp(1, 30);
-    _wheelCtrl = FixedExtentScrollController(initialItem: _flexibleDays - 1);
-  }
-
-  @override
-  void dispose() {
-    _wheelCtrl.dispose();
-    super.dispose();
-  }
-
-  String _formatLocalTimezone() {
-    final now = DateTime.now();
-    final offset = now.timeZoneOffset;
-    final sign = offset.isNegative ? '-' : '+';
-    final hours = offset.inHours.abs();
-    final mins = (offset.inMinutes.abs() % 60).toString().padLeft(2, '0');
-    final tz = now.timeZoneName.trim();
-    return tz.isNotEmpty
-        ? 'Timezone: $tz (GMT$sign$hours:$mins)'
-        : 'Timezone: Local (GMT$sign$hours:$mins)';
-  }
-
-  void _onDateTapped(DateTime date) {
-    if (date.isBefore(_today)) return;
-
-    setState(() {
-      _rangeError = null;
-      if (_startDate == null || (_startDate != null && _endDate != null)) {
-        _startDate = date;
-        _endDate = null;
-        return;
-      }
-
-      if (date.isBefore(_startDate!)) {
-        _startDate = date;
-        _endDate = null;
-        return;
-      }
-
-      final days = date.difference(_startDate!).inDays + 1;
-      if (days > 30) {
-        _rangeError = 'Please choose a trip duration between 1 and 30 days.';
-        return;
-      }
-
-      _endDate = date;
-    });
-  }
-
-  void _stepFlexibleDays(int delta) {
-    final next = (_flexibleDays + delta).clamp(1, 30);
-    if (next == _flexibleDays) return;
-    setState(() => _flexibleDays = next);
-    if (_wheelCtrl.hasClients) {
-      _wheelCtrl.animateToItem(
-        next - 1,
-        duration: PlanoraDurations.fast,
-        curve: Curves.easeOut,
-      );
-    }
-  }
-
-  void _confirm() {
-    if (_isFlexible) {
-      Navigator.of(context).pop(_DurationSelection.flexible(days: _flexibleDays));
-      return;
-    }
-    if (_startDate == null) return;
-    final end = _endDate ?? _startDate!;
-    Navigator.of(context).pop(
-      _DurationSelection.specific(startDate: _startDate!, endDate: end),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final canConfirm = _isFlexible || _startDate != null;
-    final selectedSpecificDays = (_startDate != null)
-        ? ((_endDate ?? _startDate!).difference(_startDate!).inDays + 1)
-        : 0;
-
-    final containerRadius = widget.isDialog
-        ? BorderRadius.circular(24)
-        : const BorderRadius.vertical(top: Radius.circular(28));
-
-    final sheetHeight = widget.isDialog
-        ? 640.0
-        : MediaQuery.sizeOf(context).height * 0.82;
-
-    return Container(
-      height: sheetHeight,
-      decoration: BoxDecoration(
-        color: PlanoraColors.surface,
-        borderRadius: containerRadius,
-        border: widget.isDialog
-            ? Border.all(color: PlanoraColors.border)
-            : null,
-      ),
-      child: Column(
-        children: [
-          // Drag handle (mobile bottom sheet)
-          if (!widget.isDialog) ...[
-            const SizedBox(height: 10),
-            Container(
-              width: 38,
-              height: 4,
-              decoration: BoxDecoration(
-                color: PlanoraColors.borderStrong,
-                borderRadius: PlanoraRadii.pillBorder,
-              ),
-            ),
-          ],
-
-          // Header row: "How long would you like to stay?" + Flexible Days toggle
-          Padding(
-            padding: const EdgeInsets.fromLTRB(22, 18, 18, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'How long would you like to stay?',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: PlanoraTypography.headlineMedium.copyWith(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                InkWell(
-                  key: const ValueKey('flexible-days-toggle'),
-                  borderRadius: PlanoraRadii.pillBorder,
-                  onTap: () {
-                    setState(() {
-                      _isFlexible = !_isFlexible;
-                      _rangeError = null;
-                    });
-                    if (_isFlexible) {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (_wheelCtrl.hasClients) {
-                          _wheelCtrl.jumpToItem(_flexibleDays - 1);
-                        }
-                      });
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(6, 4, 12, 4),
-                    decoration: BoxDecoration(
-                      color: _isFlexible
-                          ? PlanoraColors.accentSoft
-                          : PlanoraColors.surfaceSecondary,
-                      borderRadius: PlanoraRadii.pillBorder,
-                      border: Border.all(
-                        color: _isFlexible
-                            ? PlanoraColors.accentBorder
-                            : PlanoraColors.border,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Transform.scale(
-                          scale: 0.75,
-                          child: Switch(
-                            value: _isFlexible,
-                            activeThumbColor: Colors.white,
-                            activeTrackColor: PlanoraColors.accent,
-                            inactiveThumbColor: Colors.white,
-                            inactiveTrackColor: PlanoraColors.borderStrong,
-                            materialTapTargetSize:
-                                MaterialTapTargetSize.shrinkWrap,
-                            onChanged: (val) {
-                              setState(() {
-                                _isFlexible = val;
-                                _rangeError = null;
-                              });
-                              if (val) {
-                                WidgetsBinding.instance.addPostFrameCallback(
-                                  (_) {
-                                    if (_wheelCtrl.hasClients) {
-                                      _wheelCtrl.jumpToItem(_flexibleDays - 1);
-                                    }
-                                  },
-                                );
-                              }
-                            },
-                          ),
-                        ),
-                        Text(
-                          'Flexible Days',
-                          style: PlanoraTypography.labelLarge.copyWith(
-                            fontSize: 12,
-                            color: _isFlexible
-                                ? PlanoraColors.accentInk
-                                : PlanoraColors.inkSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Body: Specific Dates Calendar OR Flexible Days Wheel
-          Expanded(
-            child: _isFlexible
-                ? _buildFlexibleWheelBody()
-                : _buildSpecificCalendarBody(),
-          ),
-
-          // Inline range error if user tries > 30 days
-          if (_rangeError != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: PlanoraColors.dangerSoft,
-                  borderRadius: PlanoraRadii.smBorder,
-                  border: Border.all(
-                    color: PlanoraColors.danger.withValues(alpha: 0.4),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      LucideIcons.circleAlert,
-                      size: 15,
-                      color: PlanoraColors.danger,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _rangeError!,
-                        style: PlanoraTypography.bodySmall.copyWith(
-                          color: PlanoraColors.danger,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-          // Pinned Bottom Confirm CTA
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
-              child: Center(
-                child: SizedBox(
-                  width: 196,
-                  height: 48,
-                  child: Material(
-                    color: canConfirm
-                        ? PlanoraColors.ctaDark
-                        : PlanoraColors.surfaceTertiary,
-                    shape: const StadiumBorder(),
-                    child: InkWell(
-                      key: const ValueKey('duration-confirm-btn'),
-                      customBorder: const StadiumBorder(),
-                      onTap: canConfirm ? _confirm : null,
-                      child: Center(
-                        child: Text(
-                          _isFlexible
-                              ? 'Confirm'
-                              : (selectedSpecificDays > 0
-                                  ? 'Confirm · $selectedSpecificDays ${selectedSpecificDays == 1 ? 'day' : 'days'}'
-                                  : 'Confirm'),
-                          style: PlanoraTypography.labelLarge.copyWith(
-                            fontSize: 14.5,
-                            color: canConfirm
-                                ? PlanoraColors.ctaDarkInk
-                                : PlanoraColors.inkMuted,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildFlexibleWheelBody() {
-    final nights = _flexibleDays > 1 ? _flexibleDays - 1 : 0;
-    final subtitle = _flexibleDays == 1
-        ? '1 day · Day trip'
-        : '$_flexibleDays days · $nights ${nights == 1 ? 'night' : 'nights'}';
-
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        SizedBox(
-          height: 250,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              // Center rounded highlight pill matching reference
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: Container(
-                  height: 64,
-                  decoration: BoxDecoration(
-                    color: PlanoraColors.surfaceSecondary,
-                    borderRadius: PlanoraRadii.pillBorder,
-                    border: Border.all(color: PlanoraColors.border),
-                  ),
-                ),
-              ),
-              ListWheelScrollView.useDelegate(
-                key: const ValueKey('flexible-days-wheel'),
-                controller: _wheelCtrl,
-                itemExtent: 64,
-                perspective: 0.003,
-                diameterRatio: 1.5,
-                physics: const FixedExtentScrollPhysics(),
-                onSelectedItemChanged: (idx) {
-                  setState(() => _flexibleDays = idx + 1);
-                },
-                childDelegate: ListWheelChildBuilderDelegate(
-                  childCount: 30,
-                  builder: (context, index) {
-                    final day = index + 1;
-                    final isSelected = day == _flexibleDays;
-                    return Center(
-                      child: AnimatedDefaultTextStyle(
-                        duration: PlanoraDurations.fast,
-                        style: PlanoraTypography.displayHero.copyWith(
-                          fontSize: isSelected ? 36 : 25,
-                          fontWeight:
-                              isSelected ? FontWeight.w700 : FontWeight.w500,
-                          color: isSelected
-                              ? PlanoraColors.inkPrimary
-                              : PlanoraColors.inkMuted.withValues(alpha: 0.65),
-                        ),
-                        child: Text('$day'),
-                      ),
-                    );
-                  },
-                ),
-              ),
-              // Accessible +/- controls overlaid at left/right edges for Desktop Web
-              Positioned(
-                left: 38,
-                child: IconButton(
-                  key: const ValueKey('flexible-days-minus'),
-                  tooltip: 'Decrease days',
-                  onPressed:
-                      _flexibleDays > 1 ? () => _stepFlexibleDays(-1) : null,
-                  icon: Icon(
-                    LucideIcons.minus,
-                    size: 18,
-                    color: _flexibleDays > 1
-                        ? PlanoraColors.inkSecondary
-                        : PlanoraColors.borderStrong,
-                  ),
-                ),
-              ),
-              Positioned(
-                right: 38,
-                child: IconButton(
-                  key: const ValueKey('flexible-days-plus'),
-                  tooltip: 'Increase days',
-                  onPressed:
-                      _flexibleDays < 30 ? () => _stepFlexibleDays(1) : null,
-                  icon: Icon(
-                    LucideIcons.plus,
-                    size: 18,
-                    color: _flexibleDays < 30
-                        ? PlanoraColors.inkSecondary
-                        : PlanoraColors.borderStrong,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        Text(
-          subtitle,
-          style: PlanoraTypography.monoTag.copyWith(
-            fontSize: 12,
-            color: PlanoraColors.inkSecondary,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Scroll or tap + / − to choose 1–30 days',
-          style: PlanoraTypography.bodySmall.copyWith(
-            color: PlanoraColors.inkMuted,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildSpecificCalendarBody() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(22, 0, 22, 12),
-          child: Text(
-            _formatLocalTimezone(),
-            style: PlanoraTypography.bodySmall.copyWith(
-              color: PlanoraColors.inkMuted,
-              fontSize: 12,
-            ),
-          ),
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child: ListView.builder(
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
-            itemCount: _months.length,
-            itemBuilder: (context, idx) {
-              final monthStart = _months[idx];
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 24),
-                child: _MonthCalendarGrid(
-                  monthStart: monthStart,
-                  today: _today,
-                  startDate: _startDate,
-                  endDate: _endDate,
-                  onDateTap: _onDateTapped,
-                ),
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Renders one month grid with continuous rounded range pills matching the reference.
-class _MonthCalendarGrid extends StatelessWidget {
-  const _MonthCalendarGrid({
-    required this.monthStart,
-    required this.today,
-    required this.startDate,
-    required this.endDate,
-    required this.onDateTap,
-  });
-
-  final DateTime monthStart;
-  final DateTime today;
-  final DateTime? startDate;
-  final DateTime? endDate;
-  final ValueChanged<DateTime> onDateTap;
-
-  static const List<String> _weekdays = [
-    'Sun',
-    'Mon',
-    'Tue',
-    'Wed',
-    'Thu',
-    'Fri',
-    'Sat',
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    final daysInMonth =
-        DateUtils.getDaysInMonth(monthStart.year, monthStart.month);
-    // DateTime.weekday: Mon=1..Sun=7 -> convert so Sun=0..Sat=6
-    final leadingBlanks = monthStart.weekday % 7;
-    final totalCells = leadingBlanks + daysInMonth;
-    final rowCount = (totalCells / 7).ceil();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 12),
-          child: Text(
-            DateFormat('MMMM yyyy').format(monthStart),
-            style: PlanoraTypography.headlineMedium.copyWith(
-              fontSize: 19,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-        Row(
-          children: _weekdays
-              .map(
-                (w) => Expanded(
-                  child: Center(
-                    child: Text(
-                      w,
-                      style: PlanoraTypography.monoTag.copyWith(
-                        fontSize: 11,
-                        color: PlanoraColors.inkMuted,
-                      ),
-                    ),
-                  ),
-                ),
-              )
-              .toList(),
-        ),
-        const SizedBox(height: 8),
-        ...List.generate(rowCount, (row) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: Row(
-              children: List.generate(7, (col) {
-                final cellIndex = row * 7 + col;
-                final dayNumber = cellIndex - leadingBlanks + 1;
-                if (dayNumber < 1 || dayNumber > daysInMonth) {
-                  return const Expanded(child: SizedBox(height: 44));
-                }
-
-                final date = DateTime(
-                  monthStart.year,
-                  monthStart.month,
-                  dayNumber,
-                );
-                final isPast = date.isBefore(today);
-                final isToday = DateUtils.isSameDay(date, today);
-                final isStart =
-                    startDate != null && DateUtils.isSameDay(date, startDate);
-                final isEnd =
-                    endDate != null && DateUtils.isSameDay(date, endDate);
-                final hasRange = startDate != null &&
-                    endDate != null &&
-                    !DateUtils.isSameDay(startDate, endDate);
-                final isBetween = hasRange &&
-                    date.isAfter(startDate!) &&
-                    date.isBefore(endDate!);
-
-                final showLeftBand =
-                    hasRange && (isEnd || isBetween) && col > 0;
-                final showRightBand =
-                    hasRange && (isStart || isBetween) && col < 6;
-                final bandColor = PlanoraColors.ctaDark.withValues(alpha: 0.80);
-
-                return Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        // Continuous range connector band
-                        if (hasRange && (isStart || isEnd || isBetween))
-                          Positioned.fill(
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Container(
-                                    margin: const EdgeInsets.symmetric(
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: (isEnd || isBetween)
-                                          ? bandColor
-                                          : Colors.transparent,
-                                      borderRadius: BorderRadius.horizontal(
-                                        left: !showLeftBand && isBetween
-                                            ? const Radius.circular(20)
-                                            : Radius.zero,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Container(
-                                    margin: const EdgeInsets.symmetric(
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: (isStart || isBetween)
-                                          ? bandColor
-                                          : Colors.transparent,
-                                      borderRadius: BorderRadius.horizontal(
-                                        right: !showRightBand && isBetween
-                                            ? const Radius.circular(20)
-                                            : Radius.zero,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-
-                        // Interactive day circle
-                        InkWell(
-                          key: ValueKey(
-                            'cal-${date.year}-${date.month}-${date.day}',
-                          ),
-                          customBorder: const CircleBorder(),
-                          onTap: isPast ? null : () => onDateTap(date),
-                          child: Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: (isStart || isEnd)
-                                  ? PlanoraColors.ctaDark
-                                  : (isToday && !isBetween
-                                      ? PlanoraColors.accentSoft
-                                      : Colors.transparent),
-                            ),
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Text(
-                                    '$dayNumber',
-                                    style: PlanoraTypography.labelLarge.copyWith(
-                                      fontSize: 14,
-                                      fontWeight: (isStart || isEnd || isToday)
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: (isStart || isEnd || isBetween)
-                                          ? PlanoraColors.ctaDarkInk
-                                          : (isPast
-                                              ? PlanoraColors.inkMuted
-                                                  .withValues(alpha: 0.45)
-                                              : (isToday
-                                                  ? PlanoraColors.accentInk
-                                                  : PlanoraColors.inkPrimary)),
-                                    ),
-                                  ),
-                                  if (isToday &&
-                                      !isStart &&
-                                      !isEnd &&
-                                      !isBetween)
-                                    Text(
-                                      'Today',
-                                      style: PlanoraTypography.monoTag.copyWith(
-                                        fontSize: 8,
-                                        height: 1.0,
-                                        color: PlanoraColors.accentInk,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }),
-            ),
-          );
-        }),
-      ],
     );
   }
 }

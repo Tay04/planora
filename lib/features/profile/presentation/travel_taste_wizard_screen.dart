@@ -1,12 +1,14 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
+import '../../../core/widgets/loading_button.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
 import '../../../core/widgets/planora_segmented_bar.dart';
@@ -18,14 +20,16 @@ class _TasteOption {
     required this.label,
     required this.subtitle,
     required this.icon,
+    this.assetPath,
   });
 
   final String label;
   final String subtitle;
   final IconData icon;
+  final String? assetPath;
 }
 
-/// Phase 4 — 6-Step Travel Taste Onboarding & Personalization Wizard (`/profile/travel-taste`).
+/// Phase 4 — 6-Step Travel Preferences Onboarding & Personalization Wizard (`/profile/travel-taste`).
 /// Saves structured preferences to Firestore `users/{uid}.travelTaste`, which are
 /// automatically injected into Ask AI itinerary generation & recommendations.
 class TravelTasteWizardScreen extends ConsumerStatefulWidget {
@@ -43,6 +47,7 @@ class _TravelTasteWizardScreenState
   int _step = 0; // 0..5
   bool _initialized = false;
   bool _saving = false;
+  bool _saveSuccess = false;
   String? _error;
 
   final Set<String> _companions = {};
@@ -56,26 +61,25 @@ class _TravelTasteWizardScreenState
       label: 'Solo',
       subtitle: 'Flexible pacing and spontaneous coffee stops',
       icon: LucideIcons.user,
+      assetPath: PlanoraAssets.travelPreSolo,
     ),
     _TasteOption(
       label: 'Partner / Couple',
       subtitle: 'Scenic strolls, boutique stays, and memorable dinners',
       icon: LucideIcons.heart,
+      assetPath: PlanoraAssets.travelPrePartnerCouple,
     ),
     _TasteOption(
-      label: 'Solo & Friends',
+      label: 'Friends',
       subtitle: 'Social dining, shared splits, and lively neighborhoods',
       icon: LucideIcons.users,
+      assetPath: PlanoraAssets.icTravelers,
     ),
     _TasteOption(
       label: 'Family with Kids',
       subtitle: 'Relaxed transit, kid-friendly venues, and rest breaks',
       icon: LucideIcons.baby,
-    ),
-    _TasteOption(
-      label: 'Multi-Gen Group',
-      subtitle: 'Accessible pacing with comfortable seating and transport',
-      icon: LucideIcons.house,
+      assetPath: PlanoraAssets.mascotFriends,
     ),
   ];
 
@@ -84,36 +88,43 @@ class _TravelTasteWizardScreenState
       label: 'Local Food',
       subtitle: 'Hawker stalls, neighborhood eateries, and signature dishes',
       icon: LucideIcons.utensils,
+      assetPath: PlanoraAssets.interestFood,
     ),
     _TasteOption(
       label: 'Heritage Walks',
       subtitle: 'Historic quarters, temples, museums, and cultural stories',
       icon: LucideIcons.landmark,
+      assetPath: PlanoraAssets.interestCulture,
     ),
     _TasteOption(
       label: 'Nature & Hiking',
       subtitle: 'Parks, coastal trails, gardens, and panoramic lookouts',
       icon: LucideIcons.trees,
+      assetPath: PlanoraAssets.interestAdventure,
     ),
     _TasteOption(
       label: 'Cafes & Slow Living',
       subtitle: 'Specialty roasters, kissaten, and relaxed afternoons',
       icon: LucideIcons.coffee,
+      assetPath: PlanoraAssets.travelPreCafesSlowLiving,
     ),
     _TasteOption(
       label: 'Nightlife & Markets',
       subtitle: 'Night markets, rooftop lounges, and evening city walks',
       icon: LucideIcons.moonStar,
+      assetPath: PlanoraAssets.interestNightlife,
     ),
     _TasteOption(
       label: 'Shopping & Craft',
       subtitle: 'Local boutiques, craft alleys, and design districts',
       icon: LucideIcons.shoppingBag,
+      assetPath: PlanoraAssets.expenseShopping,
     ),
     _TasteOption(
       label: 'Wellness & Beaches',
       subtitle: 'Spas, hot springs, waterfront sunsets, and slow mornings',
       icon: LucideIcons.sun,
+      assetPath: PlanoraAssets.interestRelaxation,
     ),
   ];
 
@@ -122,26 +133,31 @@ class _TravelTasteWizardScreenState
       label: 'Hidden Neighborhood Gems',
       subtitle: 'Quiet alleys and local favorites off the main tourist loop',
       icon: LucideIcons.gem,
+      assetPath: PlanoraAssets.decoCompass,
     ),
     _TasteOption(
       label: 'Local Chef Recommendations',
       subtitle: 'Small family-run kitchens and regional specialties',
       icon: LucideIcons.chefHat,
+      assetPath: PlanoraAssets.expenseFood,
     ),
     _TasteOption(
       label: 'Off-Peak Sunrise Spots',
       subtitle: 'Iconic landmarks timed when crowds are lightest',
       icon: LucideIcons.sunrise,
+      assetPath: PlanoraAssets.travelPreOffPeakSunrise,
     ),
     _TasteOption(
       label: 'Pop-Up Markets & Festivals',
       subtitle: 'Weekend craft fairs, seasonal lights, and live performances',
       icon: LucideIcons.sparkles,
+      assetPath: PlanoraAssets.decoSparkles,
     ),
     _TasteOption(
       label: 'Scenic Detours',
       subtitle: 'Riverside ferries, heritage trams, and architectural views',
       icon: LucideIcons.compass,
+      assetPath: PlanoraAssets.icRoute,
     ),
   ];
 
@@ -150,26 +166,31 @@ class _TravelTasteWizardScreenState
       label: 'Overcrowded Schedules',
       subtitle: 'Keep days spacious with breathing room between stops',
       icon: LucideIcons.clock,
+      assetPath: PlanoraAssets.icCalendar,
     ),
     _TasteOption(
       label: 'Early 6 AM Starts',
       subtitle: 'Begin mornings comfortably around 09:00 or later',
       icon: LucideIcons.alarmClockOff,
+      assetPath: PlanoraAssets.travelPreEarlyStarts,
     ),
     _TasteOption(
       label: 'Long Queue Traps',
       subtitle: 'Prefer reservation-friendly or smartly timed alternatives',
       icon: LucideIcons.hourglass,
+      assetPath: PlanoraAssets.travelPreLongQueue,
     ),
     _TasteOption(
       label: 'Heavy Walking (>15k steps)',
       subtitle: 'Cluster nearby stops and recommend short transit hops',
       icon: LucideIcons.footprints,
+      assetPath: PlanoraAssets.travelPreHeavyWalking,
     ),
     _TasteOption(
       label: 'Overpriced Tourist Traps',
       subtitle: 'Focus on authentic value-for-money experiences',
       icon: LucideIcons.badgeDollarSign,
+      assetPath: PlanoraAssets.icBudget,
     ),
   ];
 
@@ -178,38 +199,50 @@ class _TravelTasteWizardScreenState
       label: 'Halal-Friendly',
       subtitle: 'Prioritize certified Halal and Muslim-friendly dining',
       icon: LucideIcons.shieldCheck,
+      assetPath: PlanoraAssets.travelPreHalalFriendly,
     ),
     _TasteOption(
       label: 'Vegetarian / Vegan',
       subtitle: 'Highlight plant-based cafes and vegetarian menus',
       icon: LucideIcons.leaf,
+      assetPath: PlanoraAssets.travelPreVegetarianVegan,
     ),
     _TasteOption(
       label: 'No Pork / No Lard',
       subtitle: 'Avoid pork-based broths and dishes in food picks',
       icon: LucideIcons.ban,
+      assetPath: PlanoraAssets.travelPreNoPorkNoLard,
     ),
     _TasteOption(
       label: 'Wheelchair Accessible',
       subtitle: 'Favor step-free routes, lifts, and accessible transit',
       icon: LucideIcons.accessibility,
+      assetPath: PlanoraAssets.travelPreWheelchairAccessible,
     ),
     _TasteOption(
       label: 'Stroller Friendly',
       subtitle: 'Avoid steep stair-heavy climbs and cramped venues',
       icon: LucideIcons.navigation,
+      assetPath: PlanoraAssets.travelPreStrollerFriendly,
     ),
     _TasteOption(
       label: 'Nut / Shellfish Allergy',
       subtitle: 'Include allergy caution notes on dining recommendations',
       icon: LucideIcons.circleAlert,
+      assetPath: PlanoraAssets.travelPreNutShellfishAllergy,
     ),
   ];
 
   void _hydrateFromProfile(UserProfile? profile) {
     if (_initialized || profile == null) return;
     _initialized = true;
-    _companions.addAll(profile.travelTaste.companions);
+    for (final raw in profile.travelTaste.companions) {
+      if (raw == 'Solo & Friends') {
+        _companions.add('Friends');
+      } else if (raw != 'Multi-Gen Group') {
+        _companions.add(raw);
+      }
+    }
     _interests.addAll(profile.travelTaste.interests);
     _surprises.addAll(profile.travelTaste.surprises);
     _avoidances.addAll(profile.travelTaste.avoidances);
@@ -248,16 +281,24 @@ class _TravelTasteWizardScreenState
               updatedAt: DateTime.now(),
             ),
           );
+      // Force Riverpod's profile stream to immediately emit the newly saved preferences
+      ref.invalidate(userProfileProvider);
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _saveSuccess = true;
+      });
+      await showBriefButtonSuccessBeat(context);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Travel Taste saved — Ask AI will now personalize every itinerary for you.',
+            'Travel Preferences saved — Ask AI will now personalize every itinerary for you.',
           ),
         ),
       );
       if (context.canPop()) {
-        context.pop(true);
+        context.pop<TravelTaste>(updatedTaste);
       } else {
         context.go('/profile');
       }
@@ -265,7 +306,8 @@ class _TravelTasteWizardScreenState
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _error = 'Unable to save Travel Taste: $e';
+        _saveSuccess = false;
+        _error = 'Unable to save Travel Preferences: $e';
       });
     }
   }
@@ -299,7 +341,7 @@ class _TravelTasteWizardScreenState
         ),
       _ => (
           kicker: 'STEP 6 OF 6 · PERSONALIZATION PREVIEW',
-          title: 'Your Travel Taste is ready',
+          title: 'Your Travel Preferences are ready',
           subtitle: 'Review how Planora AI will tailor your future itineraries and dining tips.',
         ),
     };
@@ -330,19 +372,30 @@ class _TravelTasteWizardScreenState
               child: Row(
                 children: [
                   Container(
-                    width: 40,
-                    height: 40,
+                    width: 42,
+                    height: 42,
+                    padding: opt.assetPath != null
+                        ? const EdgeInsets.all(5)
+                        : EdgeInsets.zero,
                     decoration: BoxDecoration(
-                      color: selected
-                          ? PlanoraColors.accent
-                          : PlanoraColors.surfaceSecondary,
+                      color: opt.assetPath != null
+                          ? (selected
+                              ? PlanoraColors.surface
+                              : PlanoraColors.surfaceSecondary)
+                          : (selected
+                              ? PlanoraColors.accent
+                              : PlanoraColors.surfaceSecondary),
                       borderRadius: PlanoraRadii.smBorder,
                     ),
-                    child: Icon(
-                      opt.icon,
-                      size: 18,
-                      color: selected ? Colors.white : PlanoraColors.inkPrimary,
-                    ),
+                    child: opt.assetPath != null
+                        ? Image.asset(opt.assetPath!, fit: BoxFit.contain)
+                        : Icon(
+                            opt.icon,
+                            size: 18,
+                            color: selected
+                                ? Colors.white
+                                : PlanoraColors.inkPrimary,
+                          ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
@@ -442,24 +495,17 @@ class _TravelTasteWizardScreenState
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         PlanoraCard(
-          backgroundColor: PlanoraColors.ctaDark,
-          borderColor: const Color(0xFF352B25),
+          backgroundColor: PlanoraColors.accentSoft,
+          borderColor: PlanoraColors.accentBorder,
           padding: const EdgeInsets.all(PlanoraSpacing.lg),
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: PlanoraColors.accent,
-                  borderRadius: PlanoraRadii.smBorder,
-                ),
-                child: const Icon(
-                  LucideIcons.sparkles,
-                  size: 18,
-                  color: Colors.white,
-                ),
+              Image.asset(
+                PlanoraAssets.mascotAi,
+                width: 52,
+                height: 52,
+                fit: BoxFit.contain,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -469,14 +515,14 @@ class _TravelTasteWizardScreenState
                     Text(
                       'AI PERSONALIZATION ACTIVE',
                       style: PlanoraTypography.monoTag.copyWith(
-                        color: PlanoraColors.accent,
+                        color: PlanoraColors.accentInk,
                       ),
                     ),
                     const SizedBox(height: 4),
                     Text(
                       'Ask AI will prioritize ${_interests.isEmpty ? 'balanced sightseeing' : _interests.take(3).join(', ')}, adapt pacing for ${_companions.isEmpty ? 'your group' : _companions.first}, and respect ${_avoidances.isEmpty ? 'relaxed start times' : _avoidances.take(2).join(' & ')}.',
                       style: PlanoraTypography.bodySmall.copyWith(
-                        color: PlanoraColors.ctaDarkInk,
+                        color: PlanoraColors.inkPrimary,
                       ),
                     ),
                   ],
@@ -524,7 +570,7 @@ class _TravelTasteWizardScreenState
           },
         ),
         title: Text(
-          'Travel Taste',
+          'Travel Preferences',
           style: PlanoraTypography.headlineMedium,
         ),
         actions: [
@@ -568,11 +614,44 @@ class _TravelTasteWizardScreenState
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(header.kicker, style: PlanoraTypography.monoKicker),
-                            const SizedBox(height: 6),
-                            Text(
-                              header.title,
-                              style: PlanoraTypography.headlineLarge,
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        header.kicker,
+                                        style: PlanoraTypography.monoKicker
+                                            .copyWith(
+                                          color: PlanoraColors.accentInk,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        header.title,
+                                        style: PlanoraTypography.headlineLarge,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Image.asset(
+                                  switch (_step) {
+                                    0 => PlanoraAssets.mascotFriends,
+                                    1 => PlanoraAssets.mascotExplorer,
+                                    2 => PlanoraAssets.mascotAi,
+                                    3 => PlanoraAssets.mascotThinking,
+                                    4 => PlanoraAssets.mascotWelcome,
+                                    _ => PlanoraAssets.mascotSuccess,
+                                  },
+                                  width: 68,
+                                  height: 68,
+                                  fit: BoxFit.contain,
+                                ),
+                              ],
                             ),
                             const SizedBox(height: 6),
                             Text(
@@ -650,13 +729,19 @@ class _TravelTasteWizardScreenState
                                     fullWidth: true,
                                     onPressed: () => setState(() => _step += 1),
                                   )
-                                : PlanoraButton(
+                                : LoadingButton(
                                     key: const ValueKey('taste-save-btn'),
-                                    label: 'Save Travel Taste',
+                                    label: 'Save Travel Preferences',
+                                    loadingLabel: 'Saving...',
+                                    successLabel: 'Saved!',
                                     icon: LucideIcons.check,
                                     variant: PlanoraButtonVariant.accent,
                                     fullWidth: true,
-                                    isLoading: _saving,
+                                    state: _saving
+                                        ? LoadingButtonState.loading
+                                        : (_saveSuccess
+                                            ? LoadingButtonState.success
+                                            : LoadingButtonState.idle),
                                     onPressed: _saving
                                         ? null
                                         : () => _saveTaste(profile),

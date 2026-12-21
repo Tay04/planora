@@ -1,221 +1,173 @@
-import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
+import '../../../core/widgets/animated_image_preview.dart';
+import '../../../core/widgets/animated_navigation_arrow.dart';
+import '../../../core/widgets/loading_button.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
 import '../../../core/widgets/planora_section_header.dart';
 import '../../../core/widgets/planora_status_tag.dart';
-import '../../../core/widgets/planora_text_field.dart';
+import '../../../core/widgets/planora_user_avatar.dart';
+import '../../plan_hub/domain/trip_models.dart';
 import '../domain/user_profile.dart';
 
-/// Phase 1 Profile & Settings Screen (`/profile`):
-/// - Real profile header + Edit Profile dialog
-/// - Travel Taste summary card
-/// - Travel Stories 3-column metrics
-/// - Saved Places & Subscriptions bento tiles
-/// - Plan Trash recovery dialog (Restore / Delete Permanently)
-/// - Inline Settings panel on Desktop Web (>= 1024dp), Drawer/Sheet on Mobile
-class ProfileScreen extends ConsumerWidget {
+/// Profile & Settings Screen (`/profile`):
+/// - Profile Header with live circular Profile Photo (or initials fallback)
+/// - Travel Preferences 6-step Wizard card
+/// - Travel Stories with dynamic year filter derived strictly from trip travel dates
+/// - Navigation to full-screen Edit Profile (`/profile/edit`) & Plan Trash (`/profile/trash`)
+class ProfileScreen extends ConsumerStatefulWidget {
   const ProfileScreen({super.key});
 
-  Future<void> _openEditProfileDialog(
-    BuildContext context,
-    WidgetRef ref,
-    UserProfile profile,
-  ) async {
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (_) => _EditProfileDialog(profile: profile),
-    );
+  @override
+  ConsumerState<ProfileScreen> createState() => _ProfileScreenState();
+}
 
-    if (saved == true && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Profile updated')),
-      );
-    }
-  }
+class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+  int? _selectedStoryYear;
 
-  Future<void> _openPlanTrashDialog(BuildContext context, WidgetRef ref) async {
-    await showDialog<void>(
+  Future<void> _confirmAndSignOut() async {
+    await showDialog<bool>(
       context: context,
-      builder: (ctx) => Consumer(
-        builder: (context, dialogRef, _) {
-          final trashed =
-              dialogRef.watch(trashedTripsStreamProvider).value ?? const [];
-          return AlertDialog(
-            backgroundColor: PlanoraColors.surface,
-            shape: const RoundedRectangleBorder(
-              borderRadius: PlanoraRadii.cardBorder,
-              side: BorderSide(color: PlanoraColors.border),
-            ),
-            title: Text('Plan Trash', style: PlanoraTypography.headlineMedium),
-            content: SizedBox(
-              width: 400,
-              child: trashed.isEmpty
-                  ? Text(
-                      'No trashed trips. Deleted trips stay here until restored or permanently removed.',
-                      style: PlanoraTypography.bodySmall,
-                    )
-                  : Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: trashed.map((trip) {
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: PlanoraCard(
-                            padding: const EdgeInsets.all(12),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        trip.title,
-                                        style: PlanoraTypography.titleSmall,
-                                      ),
-                                      Text(
-                                        trip.destination.city,
-                                        style: PlanoraTypography.bodySmall,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: () => dialogRef
-                                      .read(tripRepositoryProvider)
-                                      .restoreTripFromTrash(trip.id),
-                                  child: const Text('Restore'),
-                                ),
-                                IconButton(
-                                  tooltip: 'Delete permanently',
-                                  icon: const Icon(
-                                    LucideIcons.trash2,
-                                    size: 16,
-                                    color: PlanoraColors.danger,
-                                  ),
-                                  onPressed: () => dialogRef
-                                      .read(tripRepositoryProvider)
-                                      .deleteTripPermanently(trip.id),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-            ),
-            actions: [
-              PlanoraButton(
-                label: 'Close',
-                variant: PlanoraButtonVariant.secondary,
-                compact: true,
-                onPressed: () => Navigator.of(ctx).pop(),
-              ),
-            ],
-          );
-        },
+      useRootNavigator: true,
+      barrierDismissible: true,
+      builder: (dialogCtx) => _SignOutConfirmDialog(
+        onConfirmSignOut: () => ref.read(authRepositoryProvider).signOut(),
       ),
     );
   }
 
-  Future<void> _signOut(WidgetRef ref) async {
-    final isDemo = ref.read(offlineDemoModeProvider);
-    if (isDemo) {
-      ref.read(offlineDemoModeProvider.notifier).setEnabled(false);
-    } else {
-      await ref.read(authRepositoryProvider).signOut();
+  /// Collects all unique travel years across active (non-trashed) trips
+  /// strictly from `startDate`..`endDate` (never creation date, never hardcoded).
+  List<int> _extractAvailableYears(List<Trip> activeTrips) {
+    final years = <int>{};
+    for (final trip in activeTrips) {
+      if (trip.status == TripStatus.trashed) continue;
+      years.addAll(trip.travelYears);
     }
+    final sorted = years.toList()..sort((a, b) => b.compareTo(a));
+    return sorted;
+  }
+
+  /// Computes Countries, Cities, and Stories strictly for [year] across unique
+  /// non-trashed trips spanning that year (cross-year trips counted once per year).
+  ({int countries, int cities, int stories}) _computeYearStats(
+    List<Trip> activeTrips,
+    int year,
+  ) {
+    final seenTripIds = <String>{};
+    final countries = <String>{};
+    final cities = <String>{};
+
+    for (final trip in activeTrips) {
+      if (trip.status == TripStatus.trashed) continue;
+      if (!trip.travelYears.contains(year)) continue;
+      if (!seenTripIds.add(trip.id)) continue;
+
+      final country = trip.destination.country.trim().toLowerCase();
+      final city = trip.destination.city.trim().toLowerCase();
+      if (country.isNotEmpty) countries.add(country);
+      if (city.isNotEmpty) cities.add(city);
+    }
+
+    return (
+      countries: countries.length,
+      cities: cities.length,
+      stories: seenTripIds.length,
+    );
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final profileAsync = ref.watch(userProfileProvider);
-    final activeTrips = ref.watch(tripsStreamProvider).value ?? const [];
-    final trashedCount =
-        ref.watch(trashedTripsStreamProvider).value?.length ?? 0;
-    final foldersCount =
-        ref.watch(savedFoldersStreamProvider).value?.length ?? 0;
-    final isDemo = ref.watch(offlineDemoModeProvider);
+    final activeTrips = ref.watch(tripsStreamProvider).value ?? const <Trip>[];
+    final currentUid = ref.watch(authStateProvider).value?.uid;
+    final trashedCount = (ref.watch(trashedTripsStreamProvider).value ?? const [])
+        .where((t) => currentUid == null || t.createdBy == currentUid)
+        .length;
     final pad = context.horizontalPadding;
-
     final profile = profileAsync.value;
-    final derivedCountries = activeTrips
-        .map((t) => t.destination.country.trim().toUpperCase())
-        .where((c) => c.isNotEmpty)
-        .toSet()
-        .length;
-    final derivedCities = activeTrips
-        .map((t) => t.destination.city.trim().toLowerCase())
-        .where((c) => c.isNotEmpty)
-        .toSet()
-        .length;
-    final displayCountries =
-        math.max(profile?.stats.countries ?? 0, derivedCountries);
-    final displayCities = math.max(profile?.stats.cities ?? 0, derivedCities);
-    final displayStories =
-        math.max(profile?.stats.stories ?? 0, activeTrips.length);
+
+    // Dynamic Travel Stories year calculation
+    final availableYears = _extractAvailableYears(activeTrips);
+    final currentCalendarYear = DateTime.now().year;
+    final int activeYear;
+    if (_selectedStoryYear != null &&
+        availableYears.contains(_selectedStoryYear)) {
+      activeYear = _selectedStoryYear!;
+    } else if (availableYears.contains(currentCalendarYear)) {
+      activeYear = currentCalendarYear;
+    } else if (availableYears.isNotEmpty) {
+      activeYear = availableYears.first;
+    } else {
+      activeYear = currentCalendarYear;
+    }
+
+    final yearStats = _computeYearStats(activeTrips, activeYear);
+
+    final subtitleParts = <String>[
+      if (profile != null && profile.homeCity.trim().isNotEmpty)
+        profile.homeCity.trim(),
+      if (profile != null && profile.email.trim().isNotEmpty)
+        profile.email.trim(),
+    ];
 
     final profileColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // User Header
-        Row(
-          children: [
-            Container(
-              width: 62,
-              height: 62,
-              decoration: const BoxDecoration(
-                color: PlanoraColors.accent,
-                borderRadius: PlanoraRadii.cardBorder,
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                profile?.initials ?? 'TR',
-                style: PlanoraTypography.headlineLarge.copyWith(
-                  color: Colors.white,
+        // User Header (Soft Sky-Blue Profile Banner with Circular Photo / Initials)
+        // Tapping Profile Photo opens AnimatedImagePreview; tapping the rest
+        // of the card navigates to Edit Profile.
+        PlanoraCard(
+          key: const ValueKey('profile-header-card'),
+          backgroundColor: PlanoraColors.accentSoft,
+          borderColor: PlanoraColors.accentBorder,
+          padding: const EdgeInsets.all(14),
+          onTap: profile != null ? () => context.push('/profile/edit') : null,
+          child: Row(
+            children: [
+              _ProfileHeaderAvatar(profile: profile),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      profile?.displayName ?? 'Traveler',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: PlanoraTypography.headlineMedium.copyWith(
+                        fontSize: 20,
+                      ),
+                    ),
+                    if (subtitleParts.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitleParts.first,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: PlanoraTypography.bodySmall.copyWith(
+                          color: PlanoraColors.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    profile?.displayName ?? 'Traveler',
-                    style: PlanoraTypography.headlineLarge,
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${profile?.handle ?? '@traveler'} · ${profile?.homeCity ?? ''}',
-                    overflow: TextOverflow.ellipsis,
-                    style: PlanoraTypography.monoData.copyWith(
-                      fontSize: 11.5,
-                      color: PlanoraColors.inkSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (profile != null)
-              IconButton(
-                tooltip: 'Edit profile',
-                icon: const Icon(LucideIcons.pencil, size: 18),
-                onPressed: () => _openEditProfileDialog(context, ref, profile),
-              ),
-          ],
+            ],
+          ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 14),
 
-        // Travel Taste Card (Phase 4 — launches 6-step Travel Taste Wizard)
+        // Travel Preferences Card (launches 6-step Travel Preferences Wizard)
         PlanoraCard(
           key: const ValueKey('profile-travel-taste-card'),
           onTap: () => context.push('/profile/travel-taste'),
@@ -223,63 +175,84 @@ class ProfileScreen extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
-                    child: Text(
-                      'Travel Taste',
-                      overflow: TextOverflow.ellipsis,
-                      style: PlanoraTypography.titleMedium,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Travel Preferences',
+                          overflow: TextOverflow.ellipsis,
+                          style: PlanoraTypography.titleMedium,
+                        ),
+                        const SizedBox(height: 6),
+                        const PlanoraStatusTag(
+                          label: '6-STEP WIZARD',
+                          tone: PlanoraTagTone.ochre,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Personalizes Ask AI itineraries, dining & daily pacing',
+                          style: PlanoraTypography.bodySmall,
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 8),
-                  const PlanoraStatusTag(
-                    label: '6-STEP WIZARD',
-                    tone: PlanoraTagTone.coral,
-                    icon: LucideIcons.sparkles,
+                  Image.asset(
+                    PlanoraAssets.mascotPlanning,
+                    width: 68,
+                    height: 68,
+                    fit: BoxFit.contain,
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
-              Text(
-                'Personalizes Ask AI itineraries, dining & daily pacing',
-                style: PlanoraTypography.bodySmall,
-              ),
               const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  ...?profile?.travelTaste.companions,
-                  ...?profile?.travelTaste.interests,
-                  ...?profile?.travelTaste.surprises,
-                  ...?profile?.travelTaste.avoidances,
-                  ...?profile?.travelTaste.specialNeeds,
-                ]
-                    .take(8)
-                    .map(
-                      (tag) => PlanoraStatusTag(
-                        label: tag,
-                        tone: PlanoraTagTone.neutral,
-                      ),
-                    )
-                    .toList(),
-              ),
-              const SizedBox(height: 10),
+              if (profile == null || profile.travelTaste.isEmpty)
+                Text(
+                  'No travel preferences set yet.',
+                  key: const ValueKey('profile-empty-preferences-text'),
+                  style: PlanoraTypography.bodySmall.copyWith(
+                    color: PlanoraColors.inkMuted,
+                    fontStyle: FontStyle.italic,
+                  ),
+                )
+              else
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ...profile.travelTaste.companions,
+                    ...profile.travelTaste.interests,
+                    ...profile.travelTaste.surprises,
+                    ...profile.travelTaste.avoidances,
+                    ...profile.travelTaste.specialNeeds,
+                  ]
+                      .take(8)
+                      .map(
+                        (tag) => PlanoraStatusTag(
+                          label: tag,
+                          tone: PlanoraTagTone.coral,
+                        ),
+                      )
+                      .toList(),
+                ),
+              const SizedBox(height: 12),
               Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
                     'Customize preferences',
                     style: PlanoraTypography.labelLarge.copyWith(
-                      fontSize: 12.5,
-                      color: PlanoraColors.accentInk,
+                      fontSize: 13,
+                      color: PlanoraColors.accent,
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  const Icon(
-                    LucideIcons.chevronRight,
-                    size: 14,
-                    color: PlanoraColors.accentInk,
+                  const AnimatedNavigationArrow(
+                    icon: LucideIcons.chevronRight,
+                    size: 16,
+                    color: PlanoraColors.accent,
                   ),
                 ],
               ),
@@ -288,8 +261,9 @@ class ProfileScreen extends ConsumerWidget {
         ),
         const SizedBox(height: 12),
 
-        // Travel Stories Metrics
+        // Travel Stories Metrics with Dynamic Year Filter
         PlanoraCard(
+          key: const ValueKey('profile-travel-stories-card'),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -304,10 +278,54 @@ class ProfileScreen extends ConsumerWidget {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  const PlanoraStatusTag(
-                    label: '2026 RECAP',
-                    tone: PlanoraTagTone.coral,
-                  ),
+                  if (availableYears.length > 1)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 2,
+                      ),
+                      decoration: const BoxDecoration(
+                        color: PlanoraColors.ochreSoft,
+                        borderRadius: PlanoraRadii.pillBorder,
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          key: const ValueKey('travel-stories-year-dropdown'),
+                          value: activeYear,
+                          isDense: true,
+                          dropdownColor: PlanoraColors.surface,
+                          icon: const Padding(
+                            padding: EdgeInsets.only(left: 4),
+                            child: Icon(
+                              LucideIcons.chevronDown,
+                              size: 13,
+                              color: PlanoraColors.ochreInk,
+                            ),
+                          ),
+                          style: PlanoraTypography.monoTag.copyWith(
+                            color: PlanoraColors.ochreInk,
+                          ),
+                          items: availableYears.map((y) {
+                            return DropdownMenuItem<int>(
+                              key: ValueKey('travel-stories-year-$y'),
+                              value: y,
+                              child: Text('$y RECAP'),
+                            );
+                          }).toList(),
+                          onChanged: (y) {
+                            if (y != null) {
+                              setState(() => _selectedStoryYear = y);
+                            }
+                          },
+                        ),
+                      ),
+                    )
+                  else
+                    PlanoraStatusTag(
+                      key: const ValueKey('travel-stories-year-tag'),
+                      label: '$activeYear RECAP',
+                      tone: PlanoraTagTone.ochre,
+                    ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -317,90 +335,32 @@ class ProfileScreen extends ConsumerWidget {
                 children: [
                   Expanded(
                     child: _StoryMetric(
-                      num: '$displayCountries',
+                      key: const ValueKey('travel-stories-countries'),
+                      num: '${yearStats.countries}',
                       label: 'COUNTRIES',
+                      icon: LucideIcons.globe,
                     ),
                   ),
                   Expanded(
                     child: _StoryMetric(
-                      num: '$displayCities',
+                      key: const ValueKey('travel-stories-cities'),
+                      num: '${yearStats.cities}',
                       label: 'CITIES',
+                      assetPath: PlanoraAssets.icDestination,
                     ),
                   ),
                   Expanded(
                     child: _StoryMetric(
-                      num: '$displayStories',
+                      key: const ValueKey('travel-stories-count'),
+                      num: '${yearStats.stories}',
                       label: 'STORIES',
+                      assetPath: PlanoraAssets.decoPostcard,
                     ),
                   ),
                 ],
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 12),
-
-        // Library 2-column Bento
-        Row(
-          children: [
-            Expanded(
-              child: PlanoraCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: const BoxDecoration(
-                        color: PlanoraColors.accentSoft,
-                        borderRadius: PlanoraRadii.smBorder,
-                      ),
-                      child: const Icon(
-                        LucideIcons.star,
-                        size: 18,
-                        color: PlanoraColors.accentInk,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text('Saved Places', style: PlanoraTypography.titleSmall),
-                    Text(
-                      '$foldersCount folders',
-                      style: PlanoraTypography.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: PlanoraCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: const BoxDecoration(
-                        color: PlanoraColors.sageSoft,
-                        borderRadius: PlanoraRadii.smBorder,
-                      ),
-                      child: const Icon(
-                        LucideIcons.bookmark,
-                        size: 18,
-                        color: PlanoraColors.sageInk,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text('Subscriptions', style: PlanoraTypography.titleSmall),
-                    Text(
-                      'Curated guides',
-                      style: PlanoraTypography.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
         ),
       ],
     );
@@ -413,11 +373,13 @@ class ProfileScreen extends ConsumerWidget {
           const PlanoraSectionHeader(title: 'Settings & Account'),
           if (profile != null)
             _SettingsRow(
+              key: const ValueKey('profile-edit-row'),
               icon: LucideIcons.pencil,
               label: 'Edit Profile',
-              onTap: () => _openEditProfileDialog(context, ref, profile),
+              onTap: () => context.push('/profile/edit'),
             ),
           _SettingsRow(
+            key: const ValueKey('profile-plan-trash-row'),
             icon: LucideIcons.trash2,
             label: 'Plan Trash',
             trailing: trashedCount > 0
@@ -426,38 +388,26 @@ class ProfileScreen extends ConsumerWidget {
                     tone: PlanoraTagTone.coral,
                   )
                 : null,
-            onTap: () => _openPlanTrashDialog(context, ref),
+            onTap: () => context.push('/profile/trash'),
           ),
           _SettingsRow(
-            icon: LucideIcons.palette,
-            label: 'Design System Showcase',
-            onTap: () => context.push('/design-system'),
-          ),
-          _SettingsRow(
+            key: const ValueKey('profile-language-row'),
             icon: LucideIcons.globe,
             label: 'Language',
             trailing: Text(
               'English',
               style: PlanoraTypography.bodySmall,
             ),
-            onTap: () {},
+            showChevron: false,
+            onTap: null,
           ),
           _SettingsRow(
-            icon: LucideIcons.wifiOff,
-            label: 'Offline Demo Mode',
-            trailing: PlanoraStatusTag(
-              label: isDemo ? 'ACTIVE' : 'OFF',
-              tone: isDemo ? PlanoraTagTone.ochre : PlanoraTagTone.neutral,
-            ),
-            onTap: () =>
-                ref.read(offlineDemoModeProvider.notifier).toggle(),
-          ),
-          _SettingsRow(
+            key: const ValueKey('profile-sign-out-row'),
             icon: LucideIcons.logOut,
-            label: isDemo ? 'Exit Demo Mode' : 'Sign Out',
+            label: 'Sign Out',
             isDestructive: true,
             showDivider: false,
-            onTap: () => _signOut(ref),
+            onTap: _confirmAndSignOut,
           ),
         ],
       ),
@@ -517,113 +467,79 @@ class ProfileScreen extends ConsumerWidget {
   }
 }
 
-class _EditProfileDialog extends ConsumerStatefulWidget {
-  const _EditProfileDialog({required this.profile});
+class _ProfileHeaderAvatar extends StatelessWidget {
+  const _ProfileHeaderAvatar({required this.profile});
 
-  final UserProfile profile;
-
-  @override
-  ConsumerState<_EditProfileDialog> createState() => _EditProfileDialogState();
-}
-
-class _EditProfileDialogState extends ConsumerState<_EditProfileDialog> {
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _handleCtrl;
-  late final TextEditingController _cityCtrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameCtrl = TextEditingController(text: widget.profile.displayName);
-    _handleCtrl = TextEditingController(text: widget.profile.handle);
-    _cityCtrl = TextEditingController(text: widget.profile.homeCity);
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _handleCtrl.dispose();
-    _cityCtrl.dispose();
-    super.dispose();
-  }
+  final UserProfile? profile;
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: PlanoraColors.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: PlanoraRadii.cardBorder,
-        side: BorderSide(color: PlanoraColors.border),
+    final photoUrl = profile?.photoUrl?.trim();
+    final hasPhoto = photoUrl != null && photoUrl.isNotEmpty;
+
+    final avatar = PlanoraUserAvatar(
+      uid: profile?.uid ?? '',
+      initials: profile?.initials ?? 'TR',
+      fallbackPhotoUrl: photoUrl,
+      size: 56,
+      backgroundColor: PlanoraColors.accent,
+      textColor: Colors.white,
+      textStyle: PlanoraTypography.headlineLarge.copyWith(
+        color: Colors.white,
       ),
-      title: Text('Edit Profile', style: PlanoraTypography.headlineMedium),
-      content: SizedBox(
-        width: 380,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            PlanoraTextField(
-              label: 'Display Name',
-              controller: _nameCtrl,
-              prefixIcon: LucideIcons.user,
-            ),
-            const SizedBox(height: 12),
-            PlanoraTextField(
-              label: 'Handle',
-              controller: _handleCtrl,
-              prefixIcon: LucideIcons.atSign,
-            ),
-            const SizedBox(height: 12),
-            PlanoraTextField(
-              label: 'Home City',
-              controller: _cityCtrl,
-              prefixIcon: LucideIcons.mapPin,
-            ),
-          ],
+    );
+
+    if (!hasPhoto) return avatar;
+
+    return Builder(
+      builder: (avatarCtx) => MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: const ValueKey('profile-avatar-preview-trigger'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => showAnimatedImagePreview(
+            avatarCtx,
+            imageProvider: NetworkImage(photoUrl),
+            sourceRect: captureWidgetGlobalRect(avatarCtx),
+            sourceBorderRadius: BorderRadius.circular(28),
+            title: profile?.displayName ?? 'Profile Photo',
+            semanticsLabel: 'Profile photo preview',
+          ),
+          child: avatar,
         ),
       ),
-      actions: [
-        PlanoraButton(
-          label: 'Cancel',
-          variant: PlanoraButtonVariant.ghost,
-          compact: true,
-          onPressed: () => Navigator.of(context).pop(false),
-        ),
-        PlanoraButton(
-          label: 'Save',
-          variant: PlanoraButtonVariant.accent,
-          compact: true,
-          onPressed: () async {
-            await ref.read(profileRepositoryProvider).updateProfile(
-                  widget.profile.copyWith(
-                    displayName: _nameCtrl.text.trim().isEmpty
-                        ? widget.profile.displayName
-                        : _nameCtrl.text.trim(),
-                    handle: _handleCtrl.text.trim().isEmpty
-                        ? widget.profile.handle
-                        : _handleCtrl.text.trim(),
-                    homeCity: _cityCtrl.text.trim().isEmpty
-                        ? widget.profile.homeCity
-                        : _cityCtrl.text.trim(),
-                  ),
-                );
-            if (context.mounted) Navigator.of(context).pop(true);
-          },
-        ),
-      ],
     );
   }
 }
 
 class _StoryMetric extends StatelessWidget {
-  const _StoryMetric({required this.num, required this.label});
+  const _StoryMetric({
+    super.key,
+    required this.num,
+    required this.label,
+    this.icon,
+    this.assetPath,
+  });
 
   final String num;
   final String label;
+  final IconData? icon;
+  final String? assetPath;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
+        if (assetPath != null)
+          Image.asset(
+            assetPath!,
+            width: 24,
+            height: 24,
+            fit: BoxFit.contain,
+          )
+        else if (icon != null)
+          Icon(icon, size: 22, color: PlanoraColors.accent),
+        const SizedBox(height: 6),
         Text(num, style: PlanoraTypography.headlineLarge),
         const SizedBox(height: 2),
         Text(
@@ -640,58 +556,164 @@ class _StoryMetric extends StatelessWidget {
 
 class _SettingsRow extends StatelessWidget {
   const _SettingsRow({
+    super.key,
     required this.icon,
     required this.label,
     required this.onTap,
     this.trailing,
     this.isDestructive = false,
     this.showDivider = true,
+    this.showChevron = true,
   });
 
   final IconData icon;
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final Widget? trailing;
   final bool isDestructive;
   final bool showDivider;
+  final bool showChevron;
 
   @override
   Widget build(BuildContext context) {
     final color =
         isDestructive ? PlanoraColors.danger : PlanoraColors.inkPrimary;
-    return Column(
-      children: [
-        InkWell(
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 13),
-            child: Row(
-              children: [
-                Icon(icon, size: 18, color: color),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: PlanoraTypography.titleSmall.copyWith(color: color),
-                  ),
-                ),
-                if (trailing != null) ...[
-                  trailing!,
-                  const SizedBox(width: 6),
-                ],
-                Icon(
-                  LucideIcons.chevronRight,
-                  size: 16,
-                  color: isDestructive
-                      ? PlanoraColors.danger
-                      : PlanoraColors.inkMuted,
-                ),
-              ],
+    final rowBody = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 13),
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              label,
+              style: PlanoraTypography.titleSmall.copyWith(color: color),
             ),
           ),
-        ),
+          if (trailing != null) ...[
+            trailing!,
+            if (showChevron) const SizedBox(width: 6),
+          ],
+          if (showChevron)
+            AnimatedNavigationArrow(
+              icon: LucideIcons.chevronRight,
+              size: 16,
+              color: isDestructive
+                  ? PlanoraColors.danger
+                  : PlanoraColors.inkMuted,
+              enabled: onTap != null,
+            ),
+        ],
+      ),
+    );
+
+    return Column(
+      children: [
+        if (onTap != null)
+          NavigationArrowInteraction(
+            child: InkWell(onTap: onTap, child: rowBody),
+          )
+        else
+          rowBody,
         if (showDivider) const Divider(),
       ],
+    );
+  }
+}
+
+class _SignOutConfirmDialog extends StatefulWidget {
+  const _SignOutConfirmDialog({required this.onConfirmSignOut});
+
+  final Future<void> Function() onConfirmSignOut;
+
+  @override
+  State<_SignOutConfirmDialog> createState() => _SignOutConfirmDialogState();
+}
+
+class _SignOutConfirmDialogState extends State<_SignOutConfirmDialog> {
+  bool _signingOut = false;
+  String? _error;
+
+  Future<void> _handleSignOut() async {
+    if (_signingOut) return;
+    setState(() {
+      _signingOut = true;
+      _error = null;
+    });
+    try {
+      await widget.onConfirmSignOut();
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _signingOut = false;
+        _error = 'Unable to sign out right now. Please try again.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_signingOut,
+      child: AlertDialog(
+        key: const ValueKey('sign-out-confirm-dialog'),
+        backgroundColor: PlanoraColors.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.cardBorder,
+        ),
+        title: Text(
+          'Are you sure you want to sign out?',
+          style: PlanoraTypography.headlineMedium.copyWith(fontSize: 18),
+        ),
+        content: _error == null
+            ? null
+            : Text(
+                _error!,
+                key: const ValueKey('sign-out-error-text'),
+                style: PlanoraTypography.bodySmall.copyWith(
+                  color: PlanoraColors.danger,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+        actions: [
+          Row(
+            children: [
+              Expanded(
+                child: PlanoraButton(
+                  key: const ValueKey('sign-out-cancel-btn'),
+                  label: 'Cancel',
+                  variant: PlanoraButtonVariant.secondary,
+                  compact: true,
+                  fullWidth: true,
+                  onPressed: _signingOut
+                      ? null
+                      : () => Navigator.of(context).pop(false),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: LoadingButton(
+                  key: const ValueKey('sign-out-confirm-btn'),
+                  label: 'Sign Out',
+                  loadingLabel: 'Signing out...',
+                  successLabel: 'Signed out!',
+                  compact: true,
+                  fullWidth: true,
+                  backgroundColor: PlanoraColors.danger,
+                  foregroundColor: Colors.white,
+                  state: _signingOut
+                      ? LoadingButtonState.loading
+                      : LoadingButtonState.idle,
+                  onPressed: _signingOut ? null : _handleSignOut,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

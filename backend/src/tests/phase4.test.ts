@@ -45,6 +45,14 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
       )
       .digest('hex');
     expect(res.body.data.signature).toBe(expectedSig);
+
+    // Also supports plan cover photo folder
+    const coverRes = await request(app)
+      .post('/api/v1/media/sign-upload')
+      .set('Authorization', 'Bearer valid-token')
+      .send({ folder: 'covers' });
+    expect(coverRes.status).toBe(200);
+    expect(coverRes.body.data.folder).toBe('planora/covers/phase4-user-1');
   });
 
   it('scans a receipt image via Gemini Vision and normalizes category & integer minor units', async () => {
@@ -68,7 +76,6 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
     const phase4Tools = new Phase4AiToolsService({
       visionProvider: mockVision,
       geoapify,
-      isMockMode: () => false,
     });
     const app = createApp({ tokenVerifier: testTokenVerifier, phase4Tools });
 
@@ -86,6 +93,76 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
     expect(res.body.data.amountMinor).toBe(2850);
     expect(res.body.data.currency).toBe('MYR');
     expect(res.body.data.category).toBe('Food');
+  });
+
+  it('analyzes multimodal vision-chat prompts (both translation and general travel photo analysis)', async () => {
+    const mockVision: VisionJsonProvider = {
+      name: 'gemini-vision-test',
+      generateJsonFromImage: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          reply: 'Detected language: Japanese.\n- Tonkotsu Ramen — ¥1,100\n- Gyoza (5 pcs) — ¥450',
+          detectedLanguage: 'Japanese',
+          isBlurryOrUnreadable: false,
+          suggestions: ['Explain dietary allergens', 'Convert prices to MYR'],
+        }),
+      ),
+    };
+
+    const phase4Tools = new Phase4AiToolsService({
+      visionProvider: mockVision,
+      geoapify: new GeoapifyService(() => undefined),
+    });
+    const app = createApp({ tokenVerifier: testTokenVerifier, phase4Tools });
+
+    const res = await request(app)
+      .post('/api/v1/ai/vision-chat')
+      .set('Authorization', 'Bearer valid-token')
+      .send({
+        imageBase64: Buffer.from('fake-menu-image-bytes').toString('base64'),
+        mimeType: 'image/jpeg',
+        prompt: 'Translate all visible text in this image into English.',
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.data.reply).toContain('Tonkotsu Ramen');
+    expect(res.body.data.detectedLanguage).toBe('Japanese');
+    expect(res.body.data.isBlurryOrUnreadable).toBe(false);
+
+    // Non-English target language instruction (e.g. "Translate in Mandarin")
+    const mandarinVision: VisionJsonProvider = {
+      name: 'gemini-vision-test',
+      generateJsonFromImage: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          reply: 'BRT 服务已恢复正常运作。',
+          detectedLanguage: 'Malay / English',
+          isBlurryOrUnreadable: false,
+          suggestions: ['Summarize key times'],
+        }),
+      ),
+    };
+    const mandarinTools = new Phase4AiToolsService({
+      visionProvider: mandarinVision,
+      geoapify: new GeoapifyService(() => undefined),
+    });
+    const mandarinApp = createApp({
+      tokenVerifier: testTokenVerifier,
+      phase4Tools: mandarinTools,
+    });
+    const mandarinRes = await request(mandarinApp)
+      .post('/api/v1/ai/vision-chat')
+      .set('Authorization', 'Bearer valid-token')
+      .send({
+        imageBase64: Buffer.from('fake-sign-image-bytes').toString('base64'),
+        mimeType: 'image/jpeg',
+        prompt: 'Translate in Mandarin',
+      });
+
+    expect(mandarinRes.status).toBe(200);
+    expect(mandarinRes.body.data.reply).toContain('BRT');
+    const visionCall = (mandarinVision.generateJsonFromImage as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
+    expect(visionCall.userPrompt).toContain('Translate in Mandarin');
+    expect(visionCall.systemPrompt).not.toContain('Always answer the user\'s actual request in English');
   });
 
   it('translates menu/sign photos into structured English items', async () => {
@@ -111,7 +188,6 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
     const phase4Tools = new Phase4AiToolsService({
       visionProvider: mockVision,
       geoapify: new GeoapifyService(() => undefined),
-      isMockMode: () => false,
     });
     const app = createApp({ tokenVerifier: testTokenVerifier, phase4Tools });
 
@@ -180,7 +256,6 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
       primaryText: mockText,
       fallbackText: mockText,
       geoapify,
-      isMockMode: () => false,
     });
     const app = createApp({ tokenVerifier: testTokenVerifier, phase4Tools });
 
@@ -235,7 +310,6 @@ describe('Phase 4 — Cloudinary Signed Uploads, Vision OCR/Translate, Parse Lin
       primaryText: mockText,
       fallbackText: mockText,
       geoapify: new GeoapifyService(() => undefined),
-      isMockMode: () => false,
     });
     const app = createApp({ tokenVerifier: testTokenVerifier, phase4Tools });
 

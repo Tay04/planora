@@ -1,5 +1,6 @@
+import 'dart:typed_data';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
@@ -7,15 +8,24 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/network/planora_api_client.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
+import '../../../core/utils/planora_image_picker.dart';
+import '../../../core/widgets/animated_navigation_arrow.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
+import '../../../core/widgets/planora_duration_picker.dart';
+import '../../../core/widgets/planora_image_source_sheet.dart';
+import '../../../core/widgets/planora_pricing_row.dart';
 import '../../../core/widgets/planora_status_tag.dart';
+import '../../../core/widgets/streaming_text.dart';
 import '../../itinerary/data/geo_weather_repository.dart';
 import '../../plan_hub/domain/trip_models.dart';
+import '../../profile/domain/user_profile.dart';
 import '../data/ask_ai_repository.dart';
+import 'widgets/ask_ai_preference_cards.dart';
 import 'widgets/phase4_ai_modals.dart';
 
 /// Ask AI Workspace:
@@ -35,24 +45,42 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
   static const String _planMyTripPrefill =
       'Help me plan a trip. I want to visit ';
 
+  /// Tracks message IDs that have already completed streaming playback across
+  /// tab/page switches so completed AI replies never replay when revisiting.
+  static final Set<String> _completedStreamMessageIds = <String>{};
+
   final TextEditingController _inputCtrl = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode();
   final ScrollController _scrollCtrl = ScrollController();
 
   String? _boundUid;
   String? _activeConversationId;
+  String? _openSwipeConversationId;
   AiConversation? _optimisticConv;
+  TravelTaste? _freshSavedTaste;
+  PickedImageData? _attachedImage;
+  PickedImageData? _lastFailedImage;
+  final Map<String, Uint8List> _localImageBytesByMessageId = {};
+  final Set<String> _pendingStreamMessageIds = <String>{};
+  final Set<String> _justFinishedStreamIds = <String>{};
+  bool _userScrolledUp = false;
   bool _isSending = false;
   bool _isBuildingTrip = false;
+  final Map<String, String> _savedTripIdByCardKey = {};
+  final Map<String, Set<String>> _locallyAddedStopKeysByTrip = {};
   AiProgressUpdate? _liveProgress;
   String? _errorMessage;
+  String? _lastFailedPrompt;
+  Map<String, dynamic>? _lastFailedStructuredSelection;
   CancelToken? _activeCancelToken;
 
   @override
   void initState() {
     super.initState();
     _boundUid = ref.read(authStateProvider).value?.uid;
+    _scrollCtrl.addListener(_onScrollPositionChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _consumePendingTripContext();
       _consumePendingPrompt();
     });
@@ -60,11 +88,45 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
 
   @override
   void dispose() {
+    // Mark any in-flight frontend streaming replies as completed so navigating
+    // away and returning never replays them.
+    _completedStreamMessageIds.addAll(_pendingStreamMessageIds);
+    _pendingStreamMessageIds.clear();
     _activeCancelToken?.cancel('Screen disposed');
+    _scrollCtrl.removeListener(_onScrollPositionChanged);
     _inputCtrl.dispose();
     _inputFocusNode.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _onScrollPositionChanged() {
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final distanceFromBottom = pos.maxScrollExtent - pos.pixels;
+    if (distanceFromBottom > 72.0 && !_userScrolledUp) {
+      _userScrolledUp = true;
+    } else if (distanceFromBottom <= 36.0 && _userScrolledUp) {
+      _userScrolledUp = false;
+    }
+  }
+
+  void _enqueueStreamingForMessage(String messageId) {
+    if (messageId.isEmpty || _completedStreamMessageIds.contains(messageId)) {
+      return;
+    }
+    _pendingStreamMessageIds.add(messageId);
+  }
+
+  void _markMessageStreamCompleted(String messageId) {
+    final wasPending = _pendingStreamMessageIds.remove(messageId);
+    _completedStreamMessageIds.add(messageId);
+    if (wasPending && mounted) {
+      setState(() {
+        _justFinishedStreamIds.add(messageId);
+      });
+      _scrollToBottom();
+    }
   }
 
   void _resetLocalStateForUser(String? newUid) {
@@ -73,8 +135,19 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     _boundUid = newUid;
     _activeConversationId = null;
     _optimisticConv = null;
+    _freshSavedTaste = null;
+    _attachedImage = null;
+    _lastFailedImage = null;
+    _localImageBytesByMessageId.clear();
+    _pendingStreamMessageIds.clear();
+    _justFinishedStreamIds.clear();
+    _userScrolledUp = false;
+    _lastFailedPrompt = null;
+    _lastFailedStructuredSelection = null;
     _isSending = false;
     _isBuildingTrip = false;
+    _savedTripIdByCardKey.clear();
+    _locallyAddedStopKeysByTrip.clear();
     _liveProgress = null;
     _errorMessage = null;
     _inputCtrl.clear();
@@ -260,17 +333,118 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     return null;
   }
 
+  bool _stringListEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  bool _tastesEqual(TravelTaste a, TravelTaste b) {
+    return _stringListEquals(a.companions, b.companions) &&
+        _stringListEquals(a.interests, b.interests) &&
+        _stringListEquals(a.surprises, b.surprises) &&
+        _stringListEquals(a.avoidances, b.avoidances) &&
+        _stringListEquals(a.specialNeeds, b.specialNeeds);
+  }
+
+  /// Navigates directly to Profile → Travel Preferences, and when the user
+  /// saves and returns, immediately reads the latest saved preferences from
+  /// both the returned TravelTaste and Firestore (no stale cache!), updates
+  /// live state, and automatically resumes the original recommendation request
+  /// (or refreshes destination recommendations) while preserving all already-collected trip info.
+  Future<void> _handleRefinePreferences({String? resumePrompt}) async {
+    if (_isSending) return;
+    final result = await context.push<Object?>('/profile/travel-taste');
+    if (result == null || result == false || !mounted) return;
+
+    TravelTaste? freshTaste = result is TravelTaste ? result : null;
+    final user = ref.read(authStateProvider).value;
+
+    // Force-refresh Riverpod profile stream + direct Firestore fetch so no stale
+    // cached preferences can ever survive across navigation.
+    ref.invalidate(userProfileProvider);
+    if (user != null) {
+      try {
+        final fetched = await ref
+            .read(profileRepositoryProvider)
+            .fetchLatestProfile(user.uid);
+        if (fetched != null) {
+          freshTaste = fetched.travelTaste;
+        }
+      } catch (_) {
+        freshTaste ??= ref.read(userProfileProvider).value?.travelTaste;
+      }
+    }
+    freshTaste ??= ref.read(userProfileProvider).value?.travelTaste;
+
+    if (!mounted) return;
+    setState(() {
+      _freshSavedTaste = freshTaste;
+    });
+
+    final effectiveResumePrompt =
+        (resumePrompt != null && resumePrompt.trim().isNotEmpty)
+            ? resumePrompt.trim()
+            : 'I updated my Travel Preferences. Please refresh destination recommendations.';
+
+    await _sendPrompt(
+      promptText: effectiveResumePrompt,
+      structuredSelection: const {'destinationAction': 'RECOMMEND'},
+      travelTasteOverride: freshTaste,
+    );
+  }
+
+  Future<void> _openAttachmentMenu() async {
+    if (_isSending) return;
+    try {
+      final picked = await showPlanoraImageSourceSheet(
+        context,
+        title: 'Attach Photo',
+        subtitle: 'Choose a photo from your library or take a new photo.',
+      );
+      if (picked == null || !mounted) return;
+      final validationErr = PlanoraImagePicker.validateImage(picked);
+      if (validationErr != null) {
+        setState(() => _errorMessage = validationErr);
+        return;
+      }
+      // Show preview above message bar without auto-filling, auto-sending,
+      // or forcing programmatic focus (prevents iOS Safari viewport zoom/shift).
+      setState(() {
+        _attachedImage = picked;
+        _errorMessage = null;
+      });
+    } on PlanoraCameraException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
   Future<void> _sendPrompt({
     String? promptText,
+    PickedImageData? imageOverride,
     Map<String, dynamic>? structuredSelection,
+    TravelTaste? travelTasteOverride,
+    bool isRetry = false,
   }) async {
     final text = (promptText ?? _inputCtrl.text).trim();
-    if (text.isEmpty || _isSending) return;
+    final imageToSend = imageOverride ?? (promptText == null ? _attachedImage : null);
+    if ((text.isEmpty && imageToSend == null) || _isSending) return;
 
     final user = ref.read(authStateProvider).value;
     if (user == null) return;
 
-    if (promptText == null) _inputCtrl.clear();
+    if (promptText == null) {
+      _inputCtrl.clear();
+      _attachedImage = null;
+    }
 
     final convRepo = ref.read(aiConversationRepositoryProvider);
     final existingList = ref.read(aiConversationsStreamProvider).value ?? const [];
@@ -282,30 +456,48 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     final initialState = existingConv?.planningState ??
         TravelPlanningState.empty(conversationId: convId, userId: user.uid);
 
-    final userMsg = AiChatMessage(
-      id: 'user-${DateTime.now().microsecondsSinceEpoch}',
-      role: 'user',
-      text: text,
-      createdAt: DateTime.now(),
-    );
-
+    final titleSeed = text.isNotEmpty ? text : 'Photo Inquiry';
     final title = existingConv != null
         ? existingConv.title
-        : (text.length > 42 ? '${text.substring(0, 42)}...' : text);
+        : (titleSeed.length > 42 ? '${titleSeed.substring(0, 42)}...' : titleSeed);
 
-    final workingConv = (existingConv ??
-            AiConversation(
-              id: convId,
-              userId: user.uid,
-              title: title,
-              planningState: initialState,
-              messages: const [],
-              updatedAt: DateTime.now(),
-            ))
-        .copyWith(
-      updatedAt: DateTime.now(),
-      messages: [...(existingConv?.messages ?? const []), userMsg],
-    );
+    final baseConv = existingConv ??
+        AiConversation(
+          id: convId,
+          userId: user.uid,
+          title: title,
+          planningState: initialState,
+          messages: const [],
+          updatedAt: DateTime.now(),
+        );
+
+    final newUserMessageId = 'user-${DateTime.now().microsecondsSinceEpoch}';
+    final existingLastUserMsg = (isRetry && baseConv.messages.isNotEmpty)
+        ? baseConv.messages.lastWhere(
+            (m) => m.isUser,
+            orElse: () => baseConv.messages.last,
+          )
+        : null;
+    final targetUserMessageId = existingLastUserMsg?.id ?? newUserMessageId;
+    if (imageToSend != null) {
+      _localImageBytesByMessageId[targetUserMessageId] = imageToSend.bytes;
+    }
+
+    final workingConv = isRetry && baseConv.messages.isNotEmpty
+        ? baseConv.copyWith(updatedAt: DateTime.now())
+        : baseConv.copyWith(
+            updatedAt: DateTime.now(),
+            messages: [
+              ...baseConv.messages,
+              AiChatMessage(
+                id: newUserMessageId,
+                role: 'user',
+                text: text,
+                createdAt: DateTime.now(),
+                localImageBytes: imageToSend?.bytes,
+              ),
+            ],
+          );
 
     final cancelToken = CancelToken();
     _activeCancelToken = cancelToken;
@@ -313,28 +505,136 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     setState(() {
       _activeConversationId = convId;
       _optimisticConv = workingConv;
+      _userScrolledUp = false;
       _isSending = true;
       _errorMessage = null;
-      _liveProgress = const AiProgressUpdate(
-        status: 'VALIDATING_INPUT',
-        message: 'Understanding your request...',
+      _lastFailedPrompt = null;
+      _lastFailedImage = null;
+      _lastFailedStructuredSelection = null;
+      _liveProgress = AiProgressUpdate(
+        status: imageToSend != null ? 'ANALYZING_IMAGE' : 'VALIDATING_INPUT',
+        message: imageToSend != null
+            ? 'Analyzing your photo...'
+            : 'Understanding your request...',
       );
     });
 
     await convRepo.saveConversation(user.uid, workingConv);
-    _scrollToBottom();
+    _scrollToBottom(force: true);
 
     try {
+      // ── Multimodal Image + Optional Text Flow (Photo Translate & Gallery Upload) ──
+      if (imageToSend != null) {
+        final phase4Repo = ref.read(phase4ToolsRepositoryProvider);
+
+        final existingUploadedUrl = existingLastUserMsg?.imageUrl?.trim();
+        String? uploadedUrl =
+            (existingUploadedUrl != null && existingUploadedUrl.isNotEmpty)
+                ? existingUploadedUrl
+                : null;
+        if (uploadedUrl == null) {
+          if (mounted) {
+            setState(() {
+              _liveProgress = const AiProgressUpdate(
+                status: 'UPLOADING_IMAGE',
+                message: 'Uploading image securely...',
+              );
+            });
+          }
+          uploadedUrl = await phase4Repo.uploadImageToCloudinary(
+            imageToSend,
+            folder: 'menus',
+          );
+          if (!mounted || cancelToken.isCancelled) return;
+        }
+
+        // Persist Cloudinary imageUrl onto the user bubble BEFORE vision call
+        // so the sent photo remains visible in chat history even if vision fails.
+        var convWithPhotoUrl = workingConv;
+        if (uploadedUrl != null && uploadedUrl.isNotEmpty) {
+          convWithPhotoUrl = workingConv.copyWith(
+            messages: workingConv.messages
+                .map(
+                  (m) => m.id == targetUserMessageId
+                      ? AiChatMessage(
+                          id: m.id,
+                          role: m.role,
+                          text: m.text,
+                          createdAt: m.createdAt,
+                          imageUrl: uploadedUrl,
+                          localImageBytes: m.localImageBytes ??
+                              _localImageBytesByMessageId[m.id],
+                        )
+                      : m,
+                )
+                .toList(),
+          );
+          _optimisticConv = convWithPhotoUrl;
+          await convRepo.saveConversation(user.uid, convWithPhotoUrl);
+        }
+
+        if (mounted) {
+          setState(() {
+            _liveProgress = const AiProgressUpdate(
+              status: 'ANALYZING_IMAGE',
+              message: 'Analyzing image with Planora Vision...',
+            );
+          });
+        }
+
+        final destContext = workingConv.planningState.destination;
+        final visionRes = await phase4Repo.analyzeImageChat(
+          imageToSend,
+          prompt: text.isEmpty ? null : text,
+          conversationContext: destContext != null && destContext.isNotEmpty
+              ? 'Current trip destination: $destContext'
+              : null,
+          cancelToken: cancelToken,
+        );
+        if (!mounted || cancelToken.isCancelled) return;
+
+        final assistantMsg = AiChatMessage(
+          id: 'ai-vision-${DateTime.now().microsecondsSinceEpoch}',
+          role: 'assistant',
+          text: visionRes.reply,
+          createdAt: DateTime.now(),
+          suggestions: visionRes.suggestions,
+          provider: visionRes.provider,
+        );
+
+        _enqueueStreamingForMessage(assistantMsg.id);
+        final completedConv = convWithPhotoUrl.copyWith(
+          updatedAt: DateTime.now(),
+          messages: [...convWithPhotoUrl.messages, assistantMsg],
+        );
+        _optimisticConv = completedConv;
+        await convRepo.saveConversation(user.uid, completedConv);
+        return;
+      }
       final profile = ref.read(userProfileProvider).value;
+      final effectiveTravelTaste =
+          travelTasteOverride ?? _freshSavedTaste ?? profile?.travelTaste;
       final aiRepo = ref.read(askAiRepositoryProvider);
       final linkedTripId = workingConv.planningState.linkedTripId;
       final tripSearchAction =
           structuredSelection?['tripSearchAction'] as String?;
 
+      // Find the most recent generated route card in this conversation so
+      // post-itinerary follow-ups (pacing, transport, edits) have full context.
+      AiRouteCard? latestRouteCard;
+      for (final msg in workingConv.messages.reversed) {
+        if (msg.routeCard != null) {
+          latestRouteCard = msg.routeCard;
+          break;
+        }
+      }
+
       // ── Existing Trip Plan Flow (Images 2–5) ──
       // 1) Initial discovery/search request on a linked Trip Plan: search real
       //    places for this trip's destination and show the 2-part confirmation card.
-      if (linkedTripId != null && tripSearchAction == null) {
+      if (linkedTripId != null &&
+          tripSearchAction == null &&
+          latestRouteCard == null) {
         final destName = workingConv.planningState.destination ?? 'your destination';
         final days = workingConv.planningState.tripDuration ?? 3;
         final existingTitles = workingConv.planningState.existingStopTitles;
@@ -398,6 +698,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           provider: 'geoapify-search',
         );
 
+        _enqueueStreamingForMessage(searchMsg.id);
         final completedConv = workingConv.copyWith(
           updatedAt: DateTime.now(),
           messages: [...workingConv.messages, searchMsg],
@@ -422,6 +723,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           createdAt: DateTime.now(),
           provider: 'planora-context',
         );
+        _enqueueStreamingForMessage(replyMsg.id);
         final completedConv = workingConv.copyWith(
           updatedAt: DateTime.now(),
           messages: [...workingConv.messages, replyMsg],
@@ -461,10 +763,11 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
         conversationId: convId,
         prompt: effectivePrompt,
         planningState: effectiveState,
-        travelTaste: profile?.travelTaste,
+        travelTaste: effectiveTravelTaste,
         history: workingConv.messages,
         structuredSelection:
             tripSearchAction != null ? null : structuredSelection,
+        currentRouteCard: latestRouteCard,
         cancelToken: cancelToken,
         onProgress: (update) {
           if (!mounted || cancelToken.isCancelled) return;
@@ -500,6 +803,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           budgetSummary: finalRouteCard.budgetSummary,
           weatherNotice: finalRouteCard.weatherNotice,
           dateFlexibilityNote: finalRouteCard.dateFlexibilityNote,
+          pacingNote: finalRouteCard.pacingNote,
           highlights: finalRouteCard.highlights,
           stops: finalRouteCard.stops
               .map(
@@ -513,6 +817,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                   address: s.address,
                   lat: s.lat,
                   lng: s.lng,
+                  imageUrl: s.imageUrl,
                   estimatedCostMinor: s.estimatedCostMinor,
                   estimatedCostUsd: s.estimatedCostUsd,
                   requiresAdvanceBooking: s.requiresAdvanceBooking,
@@ -541,13 +846,23 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
         suggestions: result.message.suggestions,
         uiAction: result.message.uiAction,
         currencyOptions: result.message.currencyOptions,
+        experienceOptions: result.message.experienceOptions,
+        prefillHint: result.message.prefillHint,
+        destinationRecommendations: result.message.destinationRecommendations,
+        attractions: result.message.attractions,
+        pricingCards: result.message.pricingCards,
+        sources: result.message.sources,
+        intent: result.message.intent,
+        responseType: result.message.responseType,
+        preferencesStatus: result.message.preferencesStatus,
+        pendingRequestPrompt: result.message.pendingRequestPrompt,
         applyMode: applyMode,
         routeCard: finalRouteCard,
         provider: result.message.provider,
-        isMock: result.message.isMock,
         fallbackUsed: result.message.fallbackUsed,
       );
 
+      _enqueueStreamingForMessage(assistantMsg.id);
       final completedConv = workingConv.copyWith(
         title: updatedTitle,
         planningState: mergedPlanningState,
@@ -559,14 +874,22 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
       await convRepo.saveConversation(user.uid, completedConv);
     } on ApiException catch (e) {
       if (mounted && e.code != 'GENERATION_CANCELLED') {
-        setState(() => _errorMessage = e.message);
+        setState(() {
+          _errorMessage = e.message;
+          _lastFailedPrompt = text;
+          _lastFailedImage = imageToSend;
+          _lastFailedStructuredSelection = structuredSelection;
+        });
       }
     } catch (_) {
       if (mounted && !cancelToken.isCancelled) {
-        setState(
-          () => _errorMessage =
-              'Could not reach Planora AI right now. Check your backend server or retry.',
-        );
+        setState(() {
+          _errorMessage =
+              'Could not reach Planora AI right now. Please check your connection and try again.';
+          _lastFailedPrompt = text;
+          _lastFailedImage = imageToSend;
+          _lastFailedStructuredSelection = structuredSelection;
+        });
       }
     } finally {
       if (mounted) {
@@ -582,6 +905,54 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     }
   }
 
+  Future<bool> _confirmAndDeleteConversation(AiConversation conv) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: PlanoraColors.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.cardBorder,
+          side: BorderSide(color: PlanoraColors.border),
+        ),
+        title: Text(
+          'Delete this conversation?',
+          style: PlanoraTypography.headlineMedium.copyWith(fontSize: 18),
+        ),
+        content: Text(
+          'This chat history will be permanently removed from Ask AI.',
+          style: PlanoraTypography.bodySmall.copyWith(
+            color: PlanoraColors.inkSecondary,
+          ),
+        ),
+        actions: [
+          PlanoraButton(
+            key: const ValueKey('delete-conv-cancel-btn'),
+            label: 'Cancel',
+            variant: PlanoraButtonVariant.ghost,
+            compact: true,
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+          ),
+          FilledButton(
+            key: const ValueKey('delete-conv-confirm-btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: PlanoraColors.danger,
+              foregroundColor: Colors.white,
+              shape: const RoundedRectangleBorder(
+                borderRadius: PlanoraRadii.mdBorder,
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            ),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return false;
+    await _deleteConversation(conv);
+    return true;
+  }
+
   Future<void> _deleteConversation(AiConversation conv) async {
     final user = ref.read(authStateProvider).value;
     if (user == null) return;
@@ -589,37 +960,150 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           user.uid,
           conv.id,
         );
-    if (_activeConversationId == conv.id && mounted) {
-      setState(() => _activeConversationId = null);
+    if (mounted) {
+      setState(() {
+        if (_activeConversationId == conv.id) {
+          _activeConversationId = null;
+          _optimisticConv = null;
+        }
+        if (_openSwipeConversationId == conv.id) {
+          _openSwipeConversationId = null;
+        }
+      });
     }
+  }
+
+  String _friendlySaveError(Object err) {
+    final raw = err.toString().toLowerCase();
+    if (raw.contains('sign in') || raw.contains('unauthenticated')) {
+      return 'Please sign in to save this itinerary to your plans.';
+    }
+    if (raw.contains('permission-denied') || raw.contains('permission')) {
+      return 'Unable to save itinerary due to account permissions. Please sign in again or retry.';
+    }
+    if (raw.contains('network') ||
+        raw.contains('unavailable') ||
+        raw.contains('timeout')) {
+      return 'Network unavailable while saving your itinerary. Please check your connection and try again.';
+    }
+    return 'Unable to save this itinerary right now. Your plan is still here — please try again.';
   }
 
   Future<void> _buildItineraryFromCard(
     AiRouteCard card,
     TravelPlanningState state, {
     String applyMode = 'NEW_TRIP',
+    String? cardKey,
+    List<AiStopDraft>? selectedStops,
   }) async {
     if (_isBuildingTrip) return;
+
+    // Prevent duplicate trips from double-tapping Save to Plans on the same card
+    if (cardKey != null &&
+        (state.linkedTripId == null || state.linkedTripId!.isEmpty) &&
+        _savedTripIdByCardKey.containsKey(cardKey)) {
+      final existingSavedId = _savedTripIdByCardKey[cardKey]!;
+      if (mounted) context.push('/plan/$existingSavedId');
+      return;
+    }
+
     setState(() => _isBuildingTrip = true);
 
     try {
-      final user = ref.read(authStateProvider).value;
-      final profile = ref.read(userProfileProvider).value;
+      final authUser = ref.read(authStateProvider).value ??
+          ref.read(authRepositoryProvider).currentUser;
+      final uid = authUser?.uid.trim() ?? '';
+      if (uid.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Please sign in to save this itinerary to Plans.'),
+            ),
+          );
+        }
+        return;
+      }
+
+      UserProfile? profile = ref.read(userProfileProvider).value;
+      if (profile == null || profile.uid != uid) {
+        try {
+          profile =
+              await ref.read(profileRepositoryProvider).fetchLatestProfile(uid);
+        } catch (_) {
+          // Fall back to authUser displayName below.
+        }
+      }
       final repo = ref.read(tripRepositoryProvider);
 
-      final uid = user?.uid ?? '';
-      final ownerName = profile?.displayName ?? user?.displayName ?? 'Traveler';
-      final ownerInitials = profile?.initials ?? 'TR';
+      final ownerName = (profile?.displayName.trim().isNotEmpty == true)
+          ? profile!.displayName.trim()
+          : ((authUser?.displayName.trim().isNotEmpty == true)
+              ? authUser!.displayName.trim()
+              : 'Traveler');
+      final ownerInitials = profile?.initials ??
+          (ownerName.length >= 2
+              ? ownerName.substring(0, 2).toUpperCase()
+              : ownerName.toUpperCase());
+      final ownerPhotoUrl = profile?.photoUrl;
 
-      // ── Existing Linked Trip Plan: append stops to THIS trip (NEVER duplicate!) ──
+      // ── Existing Linked Trip Plan: append ONLY selected stops to THIS trip ──
       if (state.linkedTripId != null && state.linkedTripId!.isNotEmpty) {
         final targetTripId = state.linkedTripId!;
-        final existingTrip = ref.read(tripDetailProvider(targetTripId)).value;
-        final existingStops =
+        Trip? existingTrip = ref.read(tripDetailProvider(targetTripId)).value;
+        if (existingTrip == null) {
+          try {
+            existingTrip = await repo.watchTrip(targetTripId).first;
+          } catch (_) {
+            // Checked below.
+          }
+        }
+        if (existingTrip == null) {
+          throw StateError(
+            'Unable to locate the linked trip plan. Please reopen it from Plans and try again.',
+          );
+        }
+        if (!existingTrip.canEdit(uid)) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'View-only access: You can ask travel questions, but only Owners and Editors can modify this trip plan.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+
+        final candidateDrafts = selectedStops ?? card.stops;
+        if (candidateDrafts.isEmpty) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Please select at least one activity to add.'),
+              ),
+            );
+          }
+          return;
+        }
+
+        List<TripStop> existingStops =
             ref.read(tripStopsProvider(targetTripId)).value ?? const <TripStop>[];
+        if (existingStops.isEmpty && existingTrip.stopCount > 0) {
+          try {
+            existingStops = await repo.watchStops(targetTripId).first;
+          } catch (_) {
+            // Continue with available cached stops.
+          }
+        }
         final existingTitles = existingStops
             .map((s) => s.title.trim().toLowerCase())
             .toSet();
+        final existingTimeSlots = <(int, String)>{
+          for (final s in existingStops)
+            if (s.dayIndex > 0 && s.startTime.trim().isNotEmpty)
+              (s.dayIndex, s.startTime.trim()),
+        };
 
         final maxRankByDay = <int, double>{};
         for (final s in existingStops) {
@@ -627,113 +1111,237 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           if (s.orderRank > prev) maxRankByDay[s.dayIndex] = s.orderRank;
         }
 
-        final maxDays = existingTrip?.totalDays ?? state.tripDuration ?? card.days;
-        int addedCount = 0;
+        final maxDays = existingTrip.totalDays.clamp(1, 30);
+        final stopsToAdd = <TripStop>[];
+        int skippedDuplicates = 0;
+        int timeConflictCount = 0;
 
-        for (final draft in card.stops) {
-          if (existingTitles.contains(draft.title.trim().toLowerCase())) {
+        for (final draft in candidateDrafts) {
+          final normalizedTitle = draft.title.trim().toLowerCase();
+          if (normalizedTitle.isEmpty || existingTitles.contains(normalizedTitle)) {
+            skippedDuplicates++;
             continue;
           }
           final targetDay = applyMode == 'CHECKLIST'
               ? 0
               : draft.dayIndex.clamp(1, maxDays);
+          final slotKey = (targetDay, draft.startTime.trim());
+          if (targetDay > 0 &&
+              draft.startTime.trim().isNotEmpty &&
+              existingTimeSlots.contains(slotKey)) {
+            timeConflictCount++;
+          } else if (targetDay > 0 && draft.startTime.trim().isNotEmpty) {
+            existingTimeSlots.add(slotKey);
+          }
+
           final nextRank = (maxRankByDay[targetDay] ?? 0.0) + 1000.0;
           maxRankByDay[targetDay] = nextRank;
-          existingTitles.add(draft.title.trim().toLowerCase());
+          existingTitles.add(normalizedTitle);
 
-          await repo.addStop(
-            targetTripId,
+          stopsToAdd.add(
             TripStop(
               id: '',
               dayIndex: targetDay,
               orderRank: nextRank,
-              title: draft.title,
-              category: draft.category,
-              startTime: draft.startTime,
-              endTime: draft.endTime,
+              title: draft.title.trim(),
+              category: draft.category.trim().isEmpty
+                  ? 'Landmark'
+                  : draft.category.trim(),
+              startTime: draft.startTime.trim(),
+              endTime: draft.endTime.trim(),
               statusBadge: draft.requiresAdvanceBooking ? 'BOOK AHEAD' : null,
-              note: draft.note,
-              address: draft.address,
+              note: draft.note.trim(),
+              address: draft.address.trim(),
               lat: draft.lat,
               lng: draft.lng,
+              imageUrl: draft.imageUrl,
+              pricing: draft.pricing,
               transitToNext: draft.transitToNext,
               updatedBy: uid,
             ),
           );
-          addedCount += 1;
         }
 
-        if (existingTrip != null && !existingTrip.createdWithAI) {
-          await repo.updateTrip(existingTrip.copyWith(createdWithAI: true));
+        if (stopsToAdd.isEmpty) {
+          if (mounted) {
+            setState(() {
+              final bucket = _locallyAddedStopKeysByTrip.putIfAbsent(
+                targetTripId,
+                () => <String>{},
+              );
+              for (final d in candidateDrafts) {
+                bucket.add(d.title.trim().toLowerCase());
+              }
+            });
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  skippedDuplicates > 0
+                      ? 'All selected activities are already in "${existingTrip.title}".'
+                      : 'No new activities to add.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+
+        final addedStops = await repo.batchAddStops(targetTripId, stopsToAdd);
+        final addedCount = addedStops.length;
+
+        Trip afterTrip = existingTrip;
+        if (!existingTrip.createdWithAI) {
+          try {
+            afterTrip = existingTrip.copyWith(createdWithAI: true);
+            await repo.updateTrip(afterTrip);
+          } catch (e) {
+            debugPrint('[AskAI] Non-fatal createdWithAI flag update failed: $e');
+          }
+        }
+
+        if (addedCount > 0) {
+          try {
+            final nextStops = [...existingStops, ...addedStops];
+            final stopSummaries = addedStops.map((s) {
+              final dayLabel = _formatTargetDayLabel(existingTrip!, s.dayIndex);
+              return '${s.title.trim()} ($dayLabel)';
+            }).toList();
+            final detailList = stopSummaries.length <= 4
+                ? stopSummaries.join(', ')
+                : '${stopSummaries.take(3).join(', ')} and ${stopSummaries.length - 3} more';
+            await repo.recordAutoVersion(
+              trip: afterTrip.copyWith(stopCount: nextStops.length),
+              stops: nextStops,
+              beforeTrip: existingTrip,
+              beforeStops: existingStops,
+              summary:
+                  'Updated itinerary through Ask AI: added $addedCount ${addedCount == 1 ? 'stop' : 'stops'} ($detailList).',
+              savedByUid: uid,
+              savedByName: ownerName,
+              savedByInitials: ownerInitials,
+              savedByPhotoUrl: ownerPhotoUrl,
+              forceNew: true,
+            );
+          } catch (e) {
+            debugPrint('[AskAI] Non-fatal version history save failed: $e');
+          }
         }
 
         if (!mounted) return;
-        final tripLabel =
-            existingTrip?.title ?? state.linkedTripTitle ?? 'your trip';
+        setState(() {
+          final bucket = _locallyAddedStopKeysByTrip.putIfAbsent(
+            targetTripId,
+            () => <String>{},
+          );
+          for (final s in addedStops) {
+            bucket.add(s.title.trim().toLowerCase());
+          }
+        });
+
+        final tripLabel = existingTrip.title;
+        final notes = <String>[];
+        if (skippedDuplicates > 0) {
+          notes.add('$skippedDuplicates duplicate skipped');
+        }
+        if (timeConflictCount > 0) {
+          notes.add(
+            '$timeConflictCount time ${timeConflictCount == 1 ? 'overlap' : 'overlaps'} noted',
+          );
+        }
+        final suffix = notes.isEmpty ? '' : ' (${notes.join(', ')})';
+        final baseMsg = applyMode == 'CHECKLIST'
+            ? 'Added $addedCount ${addedCount == 1 ? 'idea' : 'ideas'} to Unscheduled in "$tripLabel"$suffix'
+            : 'Added $addedCount ${addedCount == 1 ? 'activity' : 'activities'} to "$tripLabel"$suffix';
+
+        ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              applyMode == 'CHECKLIST'
-                  ? 'Added $addedCount ideas to Unscheduled in "$tripLabel"'
-                  : 'Updated "$tripLabel" with $addedCount activities',
+            content: Text(baseMsg),
+            action: SnackBarAction(
+              label: 'View Plan',
+              onPressed: () {
+                if (mounted) context.push('/plan/$targetTripId');
+              },
             ),
           ),
         );
-        context.push('/plan/$targetTripId');
         return;
       }
 
       // ── Standalone Ask AI Flow: create a brand-new Trip Plan ──
-      final firstWithCoords = card.stops.firstWhere(
-        (s) => s.lat != 0 || s.lng != 0,
-        orElse: () => card.stops.first,
-      );
+      final firstWithCoords = card.stops.isNotEmpty
+          ? card.stops.firstWhere(
+              (s) => s.lat != 0 || s.lng != 0,
+              orElse: () => card.stops.first,
+            )
+          : null;
 
       final isFlexible = card.isFlexible;
-      final parsedStart =
-          !isFlexible && card.startDate != null ? DateTime.tryParse(card.startDate!) : null;
-      final parsedEnd =
-          !isFlexible && card.endDate != null ? DateTime.tryParse(card.endDate!) : null;
+      final parsedStart = !isFlexible && card.startDate != null
+          ? DateTime.tryParse(card.startDate!)
+          : null;
+      final parsedEnd = !isFlexible && card.endDate != null
+          ? DateTime.tryParse(card.endDate!)
+          : null;
 
       final summary = card.budgetSummary;
+      final simpleTitle = card.city.trim().isNotEmpty
+          ? card.city.trim()
+          : (card.country.trim().isNotEmpty
+              ? card.country.trim()
+              : card.title.trim());
+      final resolvedBudgetCurrency =
+          (summary?.userBudgetCurrency ?? state.budgetCurrency)?.trim().toUpperCase();
+      final resolvedUserBudgetMinor = summary != null
+          ? (summary.userBudgetAmount * 100).round().clamp(0, 100000000)
+          : (state.budgetAmount != null
+              ? (state.budgetAmount! * 100).round().clamp(0, 100000000)
+              : null);
+      final resolvedBaseCurrency =
+          card.currency.trim().isNotEmpty ? card.currency.trim().toUpperCase() : 'SGD';
       final createdTrip = await repo.createTrip(
         uid: uid,
         ownerName: ownerName,
         ownerInitials: ownerInitials,
-        title: card.title,
+        ownerPhotoUrl: ownerPhotoUrl,
+        title: simpleTitle,
         destinationCity: card.city,
         destinationCountry: card.country,
-        destinationLat: firstWithCoords.lat,
-        destinationLng: firstWithCoords.lng,
-        travelDateMode: card.travelDateMode,
+        destinationLat: firstWithCoords?.lat ?? state.destinationLat ?? 0,
+        destinationLng: firstWithCoords?.lng ?? state.destinationLng ?? 0,
+        travelDateMode: (isFlexible || parsedStart == null || parsedEnd == null)
+            ? TravelDateMode.flexibleDuration
+            : TravelDateMode.specificDates,
         startDate: isFlexible ? null : parsedStart,
         endDate: isFlexible ? null : parsedEnd,
-        tripDuration: card.tripDuration,
+        tripDuration: card.tripDuration.clamp(1, 30),
         preferredTravelPeriod: card.preferredTravelPeriod,
         groupSize: summary?.groupSize ?? state.groupSize,
         budgetType: summary?.budgetType ?? state.budgetType,
-        budgetCurrency: summary?.userBudgetCurrency ?? state.budgetCurrency,
-        userBudgetMinor: summary != null
-            ? (summary.userBudgetAmount * 100).round()
-            : (state.budgetAmount != null
-                ? (state.budgetAmount! * 100).round()
-                : null),
+        budgetCurrency: resolvedBudgetCurrency,
+        userBudgetMinor: resolvedUserBudgetMinor,
         createdWithAI: true,
-        baseCurrency: card.currency,
-        budgetMinor: card.totalEstimatedBudgetMinor > 0
-            ? card.totalEstimatedBudgetMinor
-            : 0,
+        baseCurrency: resolvedBaseCurrency,
+        budgetMinor: (resolvedUserBudgetMinor != null &&
+                resolvedUserBudgetMinor > 0 &&
+                (resolvedBudgetCurrency == null ||
+                    resolvedBudgetCurrency == resolvedBaseCurrency))
+            ? resolvedUserBudgetMinor
+            : (card.totalEstimatedBudgetMinor > 0
+                ? card.totalEstimatedBudgetMinor
+                : 0),
       );
 
       final dayCounters = <int, int>{};
+      final stopsToCreate = <TripStop>[];
       for (final draft in card.stops) {
-        final idxInDay = (dayCounters[draft.dayIndex] ?? 0) + 1;
-        dayCounters[draft.dayIndex] = idxInDay;
-        await repo.addStop(
-          createdTrip.id,
+        final safeDay = draft.dayIndex.clamp(0, 60);
+        final idxInDay = (dayCounters[safeDay] ?? 0) + 1;
+        dayCounters[safeDay] = idxInDay;
+        stopsToCreate.add(
           TripStop(
             id: '',
-            dayIndex: draft.dayIndex,
+            dayIndex: safeDay,
             orderRank: idxInDay * 1000.0,
             title: draft.title,
             category: draft.category,
@@ -744,25 +1352,51 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
             address: draft.address,
             lat: draft.lat,
             lng: draft.lng,
+            imageUrl: draft.imageUrl,
+            pricing: draft.pricing,
             transitToNext: draft.transitToNext,
             updatedBy: uid,
           ),
         );
       }
 
+      if (stopsToCreate.isNotEmpty) {
+        await repo.batchAddStops(createdTrip.id, stopsToCreate);
+      }
+
+      if (cardKey != null) {
+        _savedTripIdByCardKey[cardKey] = createdTrip.id;
+      }
+
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Saved "${createdTrip.title}" to Plans (${card.stops.length} stops)',
+            'Saved "${createdTrip.title}" to Plans (${stopsToCreate.length} stops)',
           ),
         ),
       );
       context.push('/plan/${createdTrip.id}');
-    } catch (e) {
+    } catch (e, st) {
+      debugPrint('[AskAI] Failed to save itinerary: $e\n$st');
       if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not save itinerary to Plans: $e')),
+          SnackBar(
+            backgroundColor: PlanoraColors.danger,
+            content: Text(_friendlySaveError(e)),
+            action: SnackBarAction(
+              label: 'Retry',
+              textColor: Colors.white,
+              onPressed: () => _buildItineraryFromCard(
+                card,
+                state,
+                applyMode: applyMode,
+                cardKey: cardKey,
+                selectedStops: selectedStops,
+              ),
+            ),
+          ),
         );
       }
     } finally {
@@ -770,9 +1404,23 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     }
   }
 
-  void _scrollToBottom() {
+  String _formatTargetDayLabel(Trip trip, int dayIndex) {
+    if (dayIndex <= 0) return 'Unscheduled';
+    if (!trip.isFlexible && trip.startDate != null) {
+      final date = trip.startDate!.add(Duration(days: dayIndex - 1));
+      return DateFormat('MMM d').format(date);
+    }
+    return 'Day $dayIndex';
+  }
+
+  void _scrollToBottom({bool force = false}) {
+    if (!force && _userScrolledUp) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollCtrl.hasClients) return;
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      if (!force && _userScrolledUp) return;
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.detached) {
+        return;
+      }
       final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
       final target = _scrollCtrl.position.maxScrollExtent + 160;
       if (reduceMotion) {
@@ -787,7 +1435,8 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     });
   }
 
-  void _openMobileConversationsSheet(List<AiConversation> conversations) {
+  void _openMobileConversationsSheet(List<AiConversation> initialConversations) {
+    String? openSwipeId;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -798,129 +1447,178 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
       ),
       builder: (ctx) {
         final maxSheetHeight = MediaQuery.sizeOf(ctx).height * 0.72;
-        return SafeArea(
-          top: false,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxSheetHeight),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(
-                PlanoraSpacing.md,
-                PlanoraSpacing.sm,
-                PlanoraSpacing.md,
-                PlanoraSpacing.md,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      margin: const EdgeInsets.only(bottom: 12),
-                      decoration: BoxDecoration(
-                        color: PlanoraColors.border,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                    ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'CONVERSATIONS (${conversations.length})',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: PlanoraTypography.monoKicker,
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            return Consumer(
+              builder: (context, sheetRef, _) {
+                final liveConversations =
+                    sheetRef.watch(aiConversationsStreamProvider).value ??
+                        initialConversations;
+                return SafeArea(
+                  top: false,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTap: () {
+                      if (openSwipeId != null) {
+                        setSheetState(() => openSwipeId = null);
+                      }
+                    },
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: maxSheetHeight),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          PlanoraSpacing.md,
+                          PlanoraSpacing.sm,
+                          PlanoraSpacing.md,
+                          PlanoraSpacing.md,
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      PlanoraButton(
-                        label: 'New Conversation',
-                        icon: LucideIcons.plus,
-                        variant: PlanoraButtonVariant.softAccent,
-                        compact: true,
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          _startNewConversationView();
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  if (conversations.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 20),
-                      child: Center(
-                        child: Text(
-                          'No conversations yet. Start by sending your first message.',
-                          style: PlanoraTypography.bodySmall,
-                        ),
-                      ),
-                    )
-                  else
-                    Flexible(
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: conversations.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 8),
-                        itemBuilder: (context, index) {
-                          final conv = conversations[index];
-                          final selected = conv.id == _activeConversationId;
-                          return PlanoraCard(
-                            backgroundColor: selected
-                                ? PlanoraColors.accentSoft
-                                : PlanoraColors.surfaceSecondary,
-                            borderColor: selected
-                                ? PlanoraColors.accentBorder
-                                : PlanoraColors.border,
-                            padding: const EdgeInsets.all(12),
-                            onTap: () {
-                              setState(() {
-                                _activeConversationId = conv.id;
-                                _errorMessage = null;
-                              });
-                              Navigator.of(ctx).pop();
-                            },
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  LucideIcons.messageSquare,
-                                  size: 16,
-                                  color: PlanoraColors.accentInk,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Center(
+                              child: Container(
+                                width: 36,
+                                height: 4,
+                                margin: const EdgeInsets.only(bottom: 12),
+                                decoration: BoxDecoration(
+                                  color: PlanoraColors.border,
+                                  borderRadius: BorderRadius.circular(999),
                                 ),
-                                const SizedBox(width: 10),
+                              ),
+                            ),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
                                 Expanded(
                                   child: Text(
-                                    conv.title,
+                                    'CONVERSATIONS (${liveConversations.length})',
+                                    key: const ValueKey(
+                                      'mobile-conversations-count-label',
+                                    ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: PlanoraTypography.titleSmall,
+                                    style: PlanoraTypography.monoKicker,
                                   ),
                                 ),
-                                IconButton(
-                                  tooltip: 'Delete conversation',
-                                  icon: const Icon(
-                                    LucideIcons.trash2,
-                                    size: 15,
-                                    color: PlanoraColors.inkMuted,
-                                  ),
+                                const SizedBox(width: 8),
+                                PlanoraButton(
+                                  label: 'New Conversation',
+                                  icon: LucideIcons.plus,
+                                  variant: PlanoraButtonVariant.softAccent,
+                                  compact: true,
                                   onPressed: () {
                                     Navigator.of(ctx).pop();
-                                    _deleteConversation(conv);
+                                    _startNewConversationView();
                                   },
                                 ),
                               ],
                             ),
-                          );
-                        },
+                            const SizedBox(height: 12),
+                            if (liveConversations.isEmpty)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 20),
+                                child: Center(
+                                  child: Text(
+                                    'No conversations yet. Start by sending your first message.',
+                                    style: PlanoraTypography.bodySmall,
+                                  ),
+                                ),
+                              )
+                            else
+                              Flexible(
+                                child: ListView.separated(
+                                  shrinkWrap: true,
+                                  itemCount: liveConversations.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(height: 8),
+                                  itemBuilder: (context, index) {
+                                    final conv = liveConversations[index];
+                                    final selected =
+                                        conv.id == _activeConversationId;
+                                    return _SwipeableConversationCard(
+                                      key: ValueKey('swipeable-conv-${conv.id}'),
+                                      conversationId: conv.id,
+                                      revealBackgroundColor:
+                                          PlanoraColors.surface,
+                                      isOpen: openSwipeId == conv.id,
+                                      onOpenChanged: (isOpen) {
+                                        setSheetState(() {
+                                          openSwipeId = isOpen ? conv.id : null;
+                                        });
+                                      },
+                                      onDeleteTap: () async {
+                                        final deleted =
+                                            await _confirmAndDeleteConversation(
+                                          conv,
+                                        );
+                                        if (deleted && sheetCtx.mounted) {
+                                          setSheetState(() {
+                                            if (openSwipeId == conv.id) {
+                                              openSwipeId = null;
+                                            }
+                                          });
+                                        }
+                                      },
+                                      child: PlanoraCard(
+                                        backgroundColor: selected
+                                            ? PlanoraColors.accentSoft
+                                            : PlanoraColors.surfaceSecondary,
+                                        borderColor: selected
+                                            ? PlanoraColors.accentBorder
+                                            : PlanoraColors.border,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 14,
+                                          vertical: 14,
+                                        ),
+                                        onTap: () {
+                                          if (openSwipeId != null) {
+                                            setSheetState(
+                                              () => openSwipeId = null,
+                                            );
+                                            return;
+                                          }
+                                          setState(() {
+                                            _activeConversationId = conv.id;
+                                            _errorMessage = null;
+                                          });
+                                          Navigator.of(ctx).pop();
+                                        },
+                                        child: Row(
+                                          children: [
+                                            Image.asset(
+                                              PlanoraAssets.navAskAi,
+                                              width: 24,
+                                              height: 24,
+                                              fit: BoxFit.contain,
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Text(
+                                                conv.title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style:
+                                                    PlanoraTypography.titleSmall,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
-                ],
-              ),
-            ),
-          ),
+                  ),
+                );
+              },
+            );
+          },
         );
       },
     );
@@ -941,6 +1639,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     ref.listen<String?>(pendingAiPromptProvider, (prev, next) {
       if (next != null && next.trim().isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
           _consumePendingPrompt();
         });
       }
@@ -949,12 +1648,26 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     ref.listen<Trip?>(pendingAiTripContextProvider, (prev, next) {
       if (next != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
           _consumePendingTripContext();
         });
       }
     });
 
-    final isDemo = ref.watch(offlineDemoModeProvider);
+    // Keep the signed-in user's Profile Travel Preferences actively watched so
+    // Ask AI always has the latest saved preferences ready for prefill & recs.
+    final profile = ref.watch(userProfileProvider).value;
+    final liveProfileTaste = profile?.travelTaste ?? _freshSavedTaste;
+    if (_freshSavedTaste != null &&
+        profile != null &&
+        _tastesEqual(profile.travelTaste, _freshSavedTaste!)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _freshSavedTaste != null) {
+          setState(() => _freshSavedTaste = null);
+        }
+      });
+    }
+    final resolvedProfileTaste = _freshSavedTaste ?? liveProfileTaste;
     final conversations =
         ref.watch(aiConversationsStreamProvider).value ?? const <AiConversation>[];
     final activeConv = _resolveActiveConversation(conversations);
@@ -981,11 +1694,9 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Text('Ask AI', style: PlanoraTypography.headlineLarge),
-                            PlanoraStatusTag(
-                              label: isDemo ? 'OFFLINE DEMO' : 'GEMINI AI',
-                              tone: isDemo
-                                  ? PlanoraTagTone.ochre
-                                  : PlanoraTagTone.sage,
+                            const PlanoraStatusTag(
+                              label: 'GEMINI AI',
+                              tone: PlanoraTagTone.sage,
                             ),
                           ],
                         ),
@@ -993,54 +1704,57 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                             activeConv.planningState.linkedTripId != null)
                           Padding(
                             padding: const EdgeInsets.only(top: 6),
-                            child: InkWell(
-                              key: const ValueKey('ask-ai-linked-trip-pill'),
-                              borderRadius: PlanoraRadii.pillBorder,
-                              onTap: () => context.push(
-                                '/plan/${activeConv.planningState.linkedTripId}',
-                              ),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
+                            child: NavigationArrowInteraction(
+                              child: InkWell(
+                                key: const ValueKey('ask-ai-linked-trip-pill'),
+                                borderRadius: PlanoraRadii.pillBorder,
+                                onTap: () => context.push(
+                                  '/plan/${activeConv.planningState.linkedTripId}',
                                 ),
-                                decoration: BoxDecoration(
-                                  color: PlanoraColors.accentSoft,
-                                  borderRadius: PlanoraRadii.pillBorder,
-                                  border: Border.all(
-                                    color: PlanoraColors.accentBorder,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
                                   ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Icon(
-                                      LucideIcons.compass,
-                                      size: 13,
-                                      color: PlanoraColors.accentInk,
+                                  decoration: BoxDecoration(
+                                    color: PlanoraColors.accentSoft,
+                                    borderRadius: PlanoraRadii.pillBorder,
+                                    border: Border.all(
+                                      color: PlanoraColors.accentBorder,
                                     ),
-                                    const SizedBox(width: 5),
-                                    Flexible(
-                                      child: Text(
-                                        activeConv
-                                                .planningState.linkedTripTitle ??
-                                            'Linked Trip',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: PlanoraTypography.labelLarge
-                                            .copyWith(
-                                          fontSize: 12,
-                                          color: PlanoraColors.accentInk,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        LucideIcons.compass,
+                                        size: 13,
+                                        color: PlanoraColors.accentInk,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Flexible(
+                                        child: Text(
+                                          activeConv.planningState
+                                                  .linkedTripTitle ??
+                                              'Linked Trip',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: PlanoraTypography.labelLarge
+                                              .copyWith(
+                                            fontSize: 12,
+                                            color: PlanoraColors.accentInk,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 3),
-                                    const Icon(
-                                      LucideIcons.chevronRight,
-                                      size: 13,
-                                      color: PlanoraColors.accentInk,
-                                    ),
-                                  ],
+                                      const SizedBox(width: 3),
+                                      const AnimatedNavigationArrow(
+                                        icon: LucideIcons.chevronRight,
+                                        size: 13,
+                                        color: PlanoraColors.accentInk,
+                                        slideDistance: 4.0,
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -1050,46 +1764,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                   ),
                   const SizedBox(width: 8),
                   Tooltip(
-                    message: 'Photo Translate (Menus & Signs)',
-                    child: InkWell(
-                      key: const ValueKey('ask-ai-photo-translate-btn'),
-                      borderRadius: PlanoraRadii.smBorder,
-                      onTap: () => showPhotoTranslateDialog(context),
-                      child: Container(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: context.isCompact ? 8 : 10,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          color: PlanoraColors.surface,
-                          borderRadius: PlanoraRadii.smBorder,
-                          border: Border.all(color: PlanoraColors.border),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              LucideIcons.languages,
-                              size: 15,
-                              color: PlanoraColors.sageInk,
-                            ),
-                            if (!context.isCompact) ...[
-                              const SizedBox(width: 6),
-                              Text(
-                                'Translate',
-                                style: PlanoraTypography.labelLarge.copyWith(
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Tooltip(
-                    message: 'Parse Travel Link / Notes',
+                    message: 'Parse Travel Link',
                     child: InkWell(
                       key: const ValueKey('ask-ai-parse-link-btn'),
                       borderRadius: PlanoraRadii.smBorder,
@@ -1158,6 +1833,13 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           child: activeConv == null
               ? _AskAiEmptyState(
                   onPlanMyTrip: _handlePlanMyTripTap,
+                  onRecommendDestinations: () => _sendPrompt(
+                    promptText:
+                        'Recommend destinations based on my travel preferences',
+                    structuredSelection: const {
+                      'destinationAction': 'RECOMMEND',
+                    },
+                  ),
                 )
               : ListView.builder(
                   controller: _scrollCtrl,
@@ -1186,6 +1868,30 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                     final isLatestAssistant = !msg.isUser &&
                         index == activeConv.messages.length - 1 &&
                         !_isSending;
+                    final linkedTripId = activeConv.planningState.linkedTripId;
+                    final linkedTrip = linkedTripId != null
+                        ? ref.watch(tripDetailProvider(linkedTripId)).value
+                        : null;
+                    final linkedTripStops = linkedTripId != null
+                        ? (ref.watch(tripStopsProvider(linkedTripId)).value ??
+                            const <TripStop>[])
+                        : const <TripStop>[];
+                    final addedStopKeys = linkedTripId != null
+                        ? <String>{
+                            ...linkedTripStops
+                                .map((s) => s.title.trim().toLowerCase()),
+                            ...?_locallyAddedStopKeysByTrip[linkedTripId],
+                          }
+                        : const <String>{};
+                    final currentUid = ref.watch(authStateProvider).value?.uid;
+                    final isViewerOnLinkedTrip =
+                        linkedTrip != null && linkedTrip.isViewer(currentUid);
+
+                    final shouldStream = !msg.isUser &&
+                        _pendingStreamMessageIds.contains(msg.id) &&
+                        !_completedStreamMessageIds.contains(msg.id);
+                    final fadeInStructuredCards = !msg.isUser &&
+                        _justFinishedStreamIds.contains(msg.id);
 
                     return Center(
                       child: ConstrainedBox(
@@ -1198,12 +1904,25 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                                 ? Duration.zero
                                 : PlanoraDurations.fast,
                             child: msg.isUser
-                                ? _UserMessageBubble(message: msg)
+                                ? _UserMessageBubble(
+                                    message: msg,
+                                    fallbackLocalBytes:
+                                        _localImageBytesByMessageId[msg.id],
+                                  )
                                 : _AssistantMessageCard(
                                     message: msg,
                                     planningState: activeConv.planningState,
+                                    profileTaste: resolvedProfileTaste,
                                     showInteractiveControls: isLatestAssistant,
+                                    animateStream: shouldStream,
+                                    fadeInCards: fadeInStructuredCards,
+                                    onStreamProgress: () =>
+                                        _scrollToBottom(force: false),
+                                    onStreamCompleted: () =>
+                                        _markMessageStreamCompleted(msg.id),
                                     isBuildingTrip: _isBuildingTrip,
+                                    isReadOnlyLinkedTrip: isViewerOnLinkedTrip,
+                                    addedStopKeys: addedStopKeys,
                                     onSuggestionTap: (s) =>
                                         _sendPrompt(promptText: s),
                                     onStructuredReply: (text, selection) =>
@@ -1211,11 +1930,33 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                                       promptText: text,
                                       structuredSelection: selection,
                                     ),
-                                    onBuildItinerary: (card) =>
+                                    onRefinePreferences: () =>
+                                        _handleRefinePreferences(),
+                                    onSetTravelPreferences: (pendingPrompt) =>
+                                        _handleRefinePreferences(
+                                      resumePrompt: pendingPrompt,
+                                    ),
+                                    onContinueWithoutPreferences:
+                                        (pendingPrompt) => _sendPrompt(
+                                      promptText:
+                                          'Continue without preferences',
+                                      structuredSelection: {
+                                        'destinationAction':
+                                            'CONTINUE_WITHOUT_PREFERENCES',
+                                        'ignorePreferences': true,
+                                        if (pendingPrompt != null &&
+                                            pendingPrompt.trim().isNotEmpty)
+                                          'originalRequestPrompt':
+                                              pendingPrompt.trim(),
+                                      },
+                                    ),
+                                    onBuildItinerary: (card, selectedStops) =>
                                         _buildItineraryFromCard(
                                       card,
                                       activeConv.planningState,
                                       applyMode: msg.applyMode,
+                                      cardKey: msg.id,
+                                      selectedStops: selectedStops,
                                     ),
                                   ),
                           ),
@@ -1237,28 +1978,67 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                   backgroundColor: PlanoraColors.dangerSoft,
                   borderColor: PlanoraColors.danger,
                   padding: const EdgeInsets.all(12),
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(
-                        LucideIcons.circleAlert,
-                        size: 16,
-                        color: PlanoraColors.danger,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _errorMessage!,
-                          style: PlanoraTypography.bodySmall.copyWith(
-                            color: PlanoraColors.inkPrimary,
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.only(top: 2),
+                            child: Icon(
+                              LucideIcons.circleAlert,
+                              size: 16,
+                              color: PlanoraColors.danger,
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _errorMessage!,
+                              style: PlanoraTypography.bodySmall.copyWith(
+                                color: PlanoraColors.inkPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 8),
-                      PlanoraButton(
-                        label: 'Dismiss',
-                        variant: PlanoraButtonVariant.ghost,
-                        compact: true,
-                        onPressed: () => setState(() => _errorMessage = null),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          if (_lastFailedPrompt != null ||
+                              _lastFailedImage != null)
+                            PlanoraButton(
+                              key: const ValueKey('ask-ai-retry-btn'),
+                              label: 'Retry',
+                              icon: LucideIcons.refreshCw,
+                              variant: PlanoraButtonVariant.secondary,
+                              compact: true,
+                              onPressed: _isSending
+                                  ? null
+                                  : () => _sendPrompt(
+                                        promptText: _lastFailedPrompt ?? '',
+                                        imageOverride: _lastFailedImage,
+                                        structuredSelection:
+                                            _lastFailedStructuredSelection,
+                                        isRetry: true,
+                                      ),
+                            ),
+                          PlanoraButton(
+                            label: 'Dismiss',
+                            variant: PlanoraButtonVariant.ghost,
+                            compact: true,
+                            onPressed: () => setState(() {
+                              _errorMessage = null;
+                              _lastFailedPrompt = null;
+                              _lastFailedImage = null;
+                              _lastFailedStructuredSelection = null;
+                            }),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -1267,7 +2047,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
             ),
           ),
 
-        // Bottom Message Input Composer
+        // Bottom Message Input Composer (+ Attachment, Optional Image Thumbnail, Input, Send)
         Container(
           decoration: const BoxDecoration(
             color: PlanoraColors.surface,
@@ -1277,61 +2057,150 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: Row(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: TextField(
-                      key: const ValueKey('ask-ai-message-input'),
-                      controller: _inputCtrl,
-                      focusNode: _inputFocusNode,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _sendPrompt(),
-                      style: PlanoraTypography.bodyMedium,
-                      decoration: InputDecoration(
-                        hintText:
-                            'Describe your destination, dates or days, group size, budget & interests...',
-                        hintStyle: PlanoraTypography.bodySmall,
-                        filled: true,
-                        fillColor: PlanoraColors.surfaceSecondary,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 12,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: PlanoraRadii.mdBorder,
-                          borderSide:
-                              const BorderSide(color: PlanoraColors.border),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: PlanoraRadii.mdBorder,
-                          borderSide:
-                              const BorderSide(color: PlanoraColors.border),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: PlanoraRadii.mdBorder,
-                          borderSide: const BorderSide(
-                            color: PlanoraColors.accent,
-                            width: 1.5,
+                  if (_attachedImage != null) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          ClipRRect(
+                            borderRadius: PlanoraRadii.mdBorder,
+                            child: Container(
+                              key: const ValueKey('ask-ai-attachment-preview'),
+                              width: 74,
+                              height: 74,
+                              decoration: BoxDecoration(
+                                color: PlanoraColors.surfaceSecondary,
+                                borderRadius: PlanoraRadii.mdBorder,
+                                border: Border.all(
+                                  color: PlanoraColors.borderStrong,
+                                ),
+                              ),
+                              child: Image.memory(
+                                _attachedImage!.bytes,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) => const Icon(
+                                  LucideIcons.image,
+                                  color: PlanoraColors.inkMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            top: -6,
+                            right: -6,
+                            child: Material(
+                              color: PlanoraColors.ctaDark,
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                key: const ValueKey(
+                                  'ask-ai-remove-attachment-btn',
+                                ),
+                                customBorder: const CircleBorder(),
+                                onTap: _isSending
+                                    ? null
+                                    : () => setState(() => _attachedImage = null),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(4),
+                                  child: Icon(
+                                    LucideIcons.x,
+                                    size: 13,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  Row(
+                    children: [
+                      Tooltip(
+                        message: 'Attach photo',
+                        child: InkWell(
+                          key: const ValueKey('ask-ai-attach-btn'),
+                          borderRadius: PlanoraRadii.pillBorder,
+                          onTap: _isSending ? null : _openAttachmentMenu,
+                          child: Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: PlanoraColors.surfaceSecondary,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: PlanoraColors.border),
+                            ),
+                            child: const Icon(
+                              LucideIcons.plus,
+                              size: 18,
+                              color: PlanoraColors.inkPrimary,
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          key: const ValueKey('ask-ai-message-input'),
+                          controller: _inputCtrl,
+                          focusNode: _inputFocusNode,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _sendPrompt(),
+                          style: PlanoraTypography.bodyMedium,
+                          decoration: InputDecoration(
+                            hintText: _attachedImage != null
+                                ? 'Ask about this photo (optional)'
+                                : 'Message',
+                            hintStyle: PlanoraTypography.bodySmall,
+                            filled: true,
+                            fillColor: PlanoraColors.surfaceSecondary,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 12,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: PlanoraRadii.mdBorder,
+                              borderSide:
+                                  const BorderSide(color: PlanoraColors.border),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: PlanoraRadii.mdBorder,
+                              borderSide:
+                                  const BorderSide(color: PlanoraColors.border),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: PlanoraRadii.mdBorder,
+                              borderSide: const BorderSide(
+                                color: PlanoraColors.accent,
+                                width: 1.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      if (_isSending)
+                        PlanoraButton(
+                          label: 'Cancel',
+                          icon: LucideIcons.x,
+                          variant: PlanoraButtonVariant.secondary,
+                          onPressed: _cancelGeneration,
+                        )
+                      else
+                        PlanoraButton(
+                          key: const ValueKey('ask-ai-send-btn'),
+                          label: 'Send',
+                          icon: LucideIcons.send,
+                          variant: PlanoraButtonVariant.accent,
+                          onPressed: () => _sendPrompt(),
+                        ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  if (_isSending)
-                    PlanoraButton(
-                      label: 'Cancel',
-                      icon: LucideIcons.x,
-                      variant: PlanoraButtonVariant.secondary,
-                      onPressed: _cancelGeneration,
-                    )
-                  else
-                    PlanoraButton(
-                      label: 'Send',
-                      icon: LucideIcons.send,
-                      variant: PlanoraButtonVariant.accent,
-                      onPressed: () => _sendPrompt(),
-                    ),
                 ],
               ),
             ),
@@ -1383,12 +2252,13 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(
-                                  LucideIcons.messageSquareDashed,
-                                  size: 26,
-                                  color: PlanoraColors.inkMuted,
+                                Image.asset(
+                                  PlanoraAssets.emptyChat,
+                                  width: 78,
+                                  height: 78,
+                                  fit: BoxFit.contain,
                                 ),
-                                const SizedBox(height: 8),
+                                const SizedBox(height: 10),
                                 Text(
                                   'No conversations yet',
                                   style: PlanoraTypography.titleSmall,
@@ -1410,58 +2280,59 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                             final item = conversations[idx];
                             final selected = item.id == _activeConversationId;
                             final destLabel = item.planningState.destination;
-                            return PlanoraCard(
-                              backgroundColor: selected
-                                  ? PlanoraColors.accentSoft
-                                  : PlanoraColors.surfaceSecondary,
-                              borderColor: selected
-                                  ? PlanoraColors.accentBorder
-                                  : PlanoraColors.border,
-                              padding: const EdgeInsets.all(12),
-                              onTap: () => setState(() {
-                                _activeConversationId = item.id;
-                                _errorMessage = null;
-                              }),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          item.title,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: PlanoraTypography.titleSmall,
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          '${destLabel != null ? "${destLabel.toUpperCase()} · " : ""}${item.messages.length} MSG',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: PlanoraTypography.monoTag
-                                              .copyWith(
-                                            color: PlanoraColors.inkMuted,
-                                          ),
-                                        ),
-                                      ],
+                            return _SwipeableConversationCard(
+                              key: ValueKey('swipeable-sidebar-conv-${item.id}'),
+                              conversationId: item.id,
+                              revealBackgroundColor: PlanoraColors.surface,
+                              isOpen: _openSwipeConversationId == item.id,
+                              onOpenChanged: (isOpen) {
+                                setState(() {
+                                  _openSwipeConversationId =
+                                      isOpen ? item.id : null;
+                                });
+                              },
+                              onDeleteTap: () =>
+                                  _confirmAndDeleteConversation(item),
+                              child: PlanoraCard(
+                                backgroundColor: selected
+                                    ? PlanoraColors.accentSoft
+                                    : PlanoraColors.surfaceSecondary,
+                                borderColor: selected
+                                    ? PlanoraColors.accentBorder
+                                    : PlanoraColors.border,
+                                padding: const EdgeInsets.all(12),
+                                onTap: () {
+                                  if (_openSwipeConversationId != null) {
+                                    setState(
+                                      () => _openSwipeConversationId = null,
+                                    );
+                                    return;
+                                  }
+                                  setState(() {
+                                    _activeConversationId = item.id;
+                                    _errorMessage = null;
+                                  });
+                                },
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      item.title,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: PlanoraTypography.titleSmall,
                                     ),
-                                  ),
-                                  InkWell(
-                                    borderRadius: PlanoraRadii.tagBorder,
-                                    onTap: () => _deleteConversation(item),
-                                    child: const Padding(
-                                      padding: EdgeInsets.all(4),
-                                      child: Icon(
-                                        LucideIcons.trash2,
-                                        size: 14,
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${destLabel != null ? "${destLabel.toUpperCase()} · " : ""}${item.messages.length} MSG',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: PlanoraTypography.monoTag.copyWith(
                                         color: PlanoraColors.inkMuted,
                                       ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             );
                           },
@@ -1481,9 +2352,13 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
 
 /// Clean Welcome Empty State shown for new users and when clicking New Conversation.
 class _AskAiEmptyState extends StatelessWidget {
-  const _AskAiEmptyState({required this.onPlanMyTrip});
+  const _AskAiEmptyState({
+    required this.onPlanMyTrip,
+    required this.onRecommendDestinations,
+  });
 
   final VoidCallback onPlanMyTrip;
+  final VoidCallback onRecommendDestinations;
 
   @override
   Widget build(BuildContext context) {
@@ -1497,19 +2372,11 @@ class _AskAiEmptyState extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: PlanoraColors.accentSoft,
-                    borderRadius: PlanoraRadii.mdBorder,
-                    border: Border.all(color: PlanoraColors.accentBorder),
-                  ),
-                  child: const Icon(
-                    LucideIcons.compass,
-                    size: 24,
-                    color: PlanoraColors.accentInk,
-                  ),
+                Image.asset(
+                  PlanoraAssets.mascotAi,
+                  width: 132,
+                  height: 132,
+                  fit: BoxFit.contain,
                 ),
                 const SizedBox(height: 16),
                 Text(
@@ -1526,11 +2393,25 @@ class _AskAiEmptyState extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 20),
-                PlanoraButton(
-                  label: 'Plan My Trip',
-                  icon: LucideIcons.sparkles,
-                  variant: PlanoraButtonVariant.accent,
-                  onPressed: onPlanMyTrip,
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    PlanoraButton(
+                      label: 'Plan My Trip',
+                      icon: LucideIcons.sparkles,
+                      variant: PlanoraButtonVariant.primary,
+                      onPressed: onPlanMyTrip,
+                    ),
+                    PlanoraButton(
+                      key: const ValueKey('empty-recommend-destinations-btn'),
+                      label: 'Recommend Destinations',
+                      icon: LucideIcons.compass,
+                      variant: PlanoraButtonVariant.secondary,
+                      onPressed: onRecommendDestinations,
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1584,10 +2465,19 @@ class _AiLiveProgressCardState extends State<_AiLiveProgressCard>
   @override
   Widget build(BuildContext context) {
     return PlanoraCard(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Center(
+            child: Image.asset(
+              PlanoraAssets.mascotThinking,
+              width: 82,
+              height: 82,
+              fit: BoxFit.contain,
+            ),
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
               if (widget.reduceMotion)
@@ -1657,27 +2547,158 @@ class _AiLiveProgressCardState extends State<_AiLiveProgressCard>
 }
 
 class _UserMessageBubble extends StatelessWidget {
-  const _UserMessageBubble({required this.message});
+  const _UserMessageBubble({
+    required this.message,
+    this.fallbackLocalBytes,
+  });
 
   final AiChatMessage message;
+  final Uint8List? fallbackLocalBytes;
+
+  void _openFullImage(
+    BuildContext context, {
+    Uint8List? bytes,
+    String? imageUrl,
+  }) {
+    if (bytes == null && (imageUrl == null || imageUrl.trim().isEmpty)) return;
+    showDialog<void>(
+      context: context,
+      useRootNavigator: true,
+      builder: (dialogCtx) => Dialog(
+        backgroundColor: PlanoraColors.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.cardBorder,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 540, maxHeight: 680),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Attached Photo',
+                        style: PlanoraTypography.headlineMedium.copyWith(
+                          fontSize: 17,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      icon: const Icon(LucideIcons.x, size: 18),
+                      onPressed: () => Navigator.of(dialogCtx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Flexible(
+                child: InteractiveViewer(
+                  minScale: 0.8,
+                  maxScale: 4.0,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: bytes != null
+                        ? Image.memory(bytes, fit: BoxFit.contain)
+                        : Image.network(
+                            imageUrl!,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => const Padding(
+                              padding: EdgeInsets.all(32),
+                              child: Icon(
+                                LucideIcons.image,
+                                size: 40,
+                                color: PlanoraColors.inkMuted,
+                              ),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final effectiveBytes =
+        (message.localImageBytes != null && message.localImageBytes!.isNotEmpty)
+            ? message.localImageBytes
+            : (fallbackLocalBytes != null && fallbackLocalBytes!.isNotEmpty
+                ? fallbackLocalBytes
+                : null);
+    final hasLocalBytes = effectiveBytes != null;
+    final hasImageUrl =
+        message.imageUrl != null && message.imageUrl!.trim().isNotEmpty;
+
     return Align(
       alignment: Alignment.centerRight,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: const BoxDecoration(
-            color: PlanoraColors.ctaDark,
+          decoration: BoxDecoration(
+            color: PlanoraColors.accentSoft,
             borderRadius: PlanoraRadii.cardBorder,
+            border: Border.all(color: PlanoraColors.accentBorder),
           ),
-          child: Text(
-            message.text,
-            style: PlanoraTypography.bodyMedium.copyWith(
-              color: PlanoraColors.ctaDarkInk,
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (hasLocalBytes || hasImageUrl) ...[
+                GestureDetector(
+                  key: ValueKey('user-msg-img-btn-${message.id}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _openFullImage(
+                    context,
+                    bytes: effectiveBytes,
+                    imageUrl: message.imageUrl,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: PlanoraRadii.mdBorder,
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        minWidth: 120,
+                        minHeight: 96,
+                        maxWidth: 220,
+                        maxHeight: 190,
+                      ),
+                      color: PlanoraColors.surfaceSecondary,
+                      child: hasLocalBytes
+                          ? Image.memory(
+                              effectiveBytes,
+                              key: ValueKey('user-msg-img-${message.id}'),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  const SizedBox.shrink(),
+                            )
+                          : Image.network(
+                              message.imageUrl!,
+                              key: ValueKey('user-msg-img-${message.id}'),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  const SizedBox.shrink(),
+                            ),
+                    ),
+                  ),
+                ),
+                if (message.text.trim().isNotEmpty) const SizedBox(height: 8),
+              ],
+              if (message.text.trim().isNotEmpty)
+                Text(
+                  message.text,
+                  style: PlanoraTypography.bodyMedium.copyWith(
+                    color: PlanoraColors.inkPrimary,
+                  ),
+                ),
+            ],
           ),
         ),
       ),
@@ -1689,33 +2710,55 @@ class _AssistantMessageCard extends StatelessWidget {
   const _AssistantMessageCard({
     required this.message,
     required this.planningState,
+    this.profileTaste,
     required this.showInteractiveControls,
+    this.animateStream = false,
+    this.fadeInCards = false,
+    this.onStreamProgress,
+    this.onStreamCompleted,
     required this.isBuildingTrip,
+    this.isReadOnlyLinkedTrip = false,
+    this.addedStopKeys = const <String>{},
     required this.onSuggestionTap,
     required this.onStructuredReply,
+    required this.onRefinePreferences,
+    required this.onSetTravelPreferences,
+    required this.onContinueWithoutPreferences,
     required this.onBuildItinerary,
   });
 
   final AiChatMessage message;
   final TravelPlanningState planningState;
+  final TravelTaste? profileTaste;
   final bool showInteractiveControls;
+  final bool animateStream;
+  final bool fadeInCards;
+  final VoidCallback? onStreamProgress;
+  final VoidCallback? onStreamCompleted;
   final bool isBuildingTrip;
+  final bool isReadOnlyLinkedTrip;
+  final Set<String> addedStopKeys;
   final ValueChanged<String> onSuggestionTap;
   final void Function(String promptText, Map<String, dynamic> selection)
       onStructuredReply;
-  final ValueChanged<AiRouteCard> onBuildItinerary;
+  final VoidCallback onRefinePreferences;
+  final ValueChanged<String?> onSetTravelPreferences;
+  final ValueChanged<String?> onContinueWithoutPreferences;
+  final void Function(AiRouteCard card, List<AiStopDraft>? selectedStops)
+      onBuildItinerary;
 
   @override
   Widget build(BuildContext context) {
     final provider = message.provider ?? '';
     final (String, PlanoraTagTone) providerBadge = provider.startsWith('groq')
         ? ('GROQ FALLBACK', PlanoraTagTone.ochre)
-        : provider == 'mock-ai'
-            ? ('MOCK AI', PlanoraTagTone.ochre)
-            : provider == 'offline-demo'
-                ? ('OFFLINE DEMO', PlanoraTagTone.ochre)
-                : provider == 'planning-engine'
-                    ? ('PLANNING ASSISTANT', PlanoraTagTone.neutral)
+        : provider == 'planning-engine'
+            ? ('PLANNING ASSISTANT', PlanoraTagTone.lavender)
+            : provider == 'deepseek-pricing'
+                ? ('LIVE PRICING', PlanoraTagTone.sage)
+                : provider == 'preferences-validator' ||
+                        provider == 'intent-router'
+                    ? ('PLANORA AI', PlanoraTagTone.lavender)
                     : provider == 'cache'
                         ? ('CACHED', PlanoraTagTone.sage)
                         : ('GEMINI AI', PlanoraTagTone.sage);
@@ -1730,98 +2773,240 @@ class _AssistantMessageCard extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  const Icon(
-                    LucideIcons.sparkles,
-                    size: 15,
-                    color: PlanoraColors.accentInk,
+                  Image.asset(
+                    PlanoraAssets.mascotAi,
+                    width: 22,
+                    height: 22,
+                    fit: BoxFit.contain,
                   ),
-                  const SizedBox(width: 6),
-                  Text('PLANORA ASSISTANT', style: PlanoraTypography.monoKicker),
-                  const Spacer(),
-                  if (message.provider != null)
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      'PLANORA ASSISTANT',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: PlanoraTypography.monoKicker,
+                    ),
+                  ),
+                  if (message.provider != null) ...[
+                    const SizedBox(width: 8),
                     PlanoraStatusTag(
                       label: providerBadge.$1,
                       tone: providerBadge.$2,
                     ),
+                  ],
                 ],
               ),
               const SizedBox(height: 8),
-              Text(message.text, style: PlanoraTypography.bodyMedium),
+              StreamingText(
+                key: ValueKey('assistant-stream-text-${message.id}'),
+                text: message.text,
+                style: PlanoraTypography.bodyMedium,
+                animate: animateStream,
+                onProgressTick: onStreamProgress,
+                onCompleted: onStreamCompleted,
+              ),
             ],
           ),
         ),
 
+        // Wait until text finishes streaming before subtly fading in validated
+        // cards and interactive controls (instant for Chat History / Reduce Motion / Skip).
+        if (!animateStream) ...[
+
         // Interactive Inline Selectors (Never forced — user can also type naturally)
-        if (showInteractiveControls && message.uiAction == 'DATE_MODE_SELECTOR') ...[
+        if (showInteractiveControls &&
+            (message.uiAction == 'DATE_MODE_SELECTOR' ||
+                message.uiAction == 'SPECIFIC_DATE_RANGE_PICKER' ||
+                message.uiAction == 'FLEXIBLE_DURATION_SELECTOR')) ...[
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              PlanoraButton(
-                label: 'Specific Dates',
-                icon: LucideIcons.calendarRange,
-                variant: PlanoraButtonVariant.secondary,
-                compact: true,
-                onPressed: () => onStructuredReply(
-                  'Specific Dates',
-                  {'travelDateMode': 'SPECIFIC_DATES'},
-                ),
-              ),
-              PlanoraButton(
-                label: 'Flexible Duration',
-                icon: LucideIcons.clock,
-                variant: PlanoraButtonVariant.softAccent,
-                compact: true,
-                onPressed: () => onStructuredReply(
-                  'Flexible Duration',
-                  {'travelDateMode': 'FLEXIBLE_DURATION'},
-                ),
-              ),
-            ],
+          PlanoraDurationPicker(
+            key: ValueKey('ask-ai-duration-picker-${message.id}'),
+            presentation: PlanoraDurationPickerPresentation.inlineCard,
+            initialFlexible: message.uiAction == 'FLEXIBLE_DURATION_SELECTOR',
+            initialSelection: _initialDurationSelectionFromState(
+              planningState,
+              preferFlexible: message.uiAction == 'FLEXIBLE_DURATION_SELECTOR',
+            ),
+            onConfirm: (selection) {
+              final fmt = DateFormat('yyyy-MM-dd');
+              if (selection.mode == TravelDateMode.specificDates &&
+                  selection.startDate != null &&
+                  selection.endDate != null) {
+                final startYmd = fmt.format(selection.startDate!);
+                final endYmd = fmt.format(selection.endDate!);
+                final days = selection.totalDays;
+                onStructuredReply(
+                  'From $startYmd to $endYmd ($days ${days == 1 ? "day" : "days"})',
+                  {
+                    'travelDateMode': 'SPECIFIC_DATES',
+                    'startDate': startYmd,
+                    'endDate': endYmd,
+                    'tripDuration': days,
+                  },
+                );
+              } else {
+                final days = selection.totalDays;
+                onStructuredReply(
+                  '$days ${days == 1 ? "day" : "days"}',
+                  {
+                    'travelDateMode': 'FLEXIBLE_DURATION',
+                    'tripDuration': days,
+                  },
+                );
+              }
+            },
           ),
         ],
 
         if (showInteractiveControls &&
-            message.uiAction == 'SPECIFIC_DATE_RANGE_PICKER') ...[
+            message.uiAction == 'GROUP_SIZE_SELECTOR') ...[
           const SizedBox(height: 10),
-          _InlineDateRangePickerCard(
-            onConfirm: (startYmd, endYmd, days) => onStructuredReply(
-              'From $startYmd to $endYmd ($days ${days == 1 ? "day" : "days"})',
-              {
-                'travelDateMode': 'SPECIFIC_DATES',
-                'startDate': startYmd,
-                'endDate': endYmd,
-                'tripDuration': days,
-              },
-            ),
-          ),
-        ],
-
-        if (showInteractiveControls &&
-            message.uiAction == 'FLEXIBLE_DURATION_SELECTOR') ...[
-          const SizedBox(height: 10),
-          _InlineFlexibleDurationCard(
-            initialDays: planningState.tripDuration ?? 5,
-            onConfirm: (days) => onStructuredReply(
-              '$days ${days == 1 ? "day" : "days"}',
-              {
-                'travelDateMode': 'FLEXIBLE_DURATION',
-                'tripDuration': days,
-              },
-            ),
+          AskAiGroupSizeSelectorCard(
+            key: ValueKey('group-size-card-${message.id}'),
+            prefillHint: message.prefillHint,
+            profileTaste: profileTaste,
+            onConfirm: (groupSize, adults, children, companionLabel) {
+              final breakdown = children > 0
+                  ? '$adults ${adults == 1 ? 'adult' : 'adults'}, $children ${children == 1 ? 'child' : 'children'}'
+                  : '$adults ${adults == 1 ? 'adult' : 'adults'}';
+              final details = companionLabel != null
+                  ? '$breakdown · $companionLabel'
+                  : breakdown;
+              onStructuredReply(
+                '$groupSize ${groupSize == 1 ? 'traveller' : 'travellers'} ($details)',
+                {
+                  'groupSize': groupSize,
+                  'adults': adults,
+                  'children': children,
+                  'companionLabel': ?companionLabel,
+                },
+              );
+            },
           ),
         ],
 
         if (showInteractiveControls &&
             message.uiAction == 'TRAVEL_INTERESTS_SELECTOR') ...[
           const SizedBox(height: 10),
-          _InlineInterestChipsCard(
+          AskAiTravelInterestsCard(
+            key: ValueKey('travel-interests-card-${message.id}'),
             initialSelected: planningState.travelInterests,
-            onConfirm: (selected) => onStructuredReply(
+            prefillHint: message.prefillHint,
+            profileTaste: profileTaste,
+            onConfirm: (selected, tripOverrides) => onStructuredReply(
               selected.join(', '),
-              {'travelInterests': selected},
+              {
+                'travelInterests': selected,
+                if (tripOverrides != null)
+                  'tripPreferences': tripOverrides.toMap(),
+              },
             ),
+          ),
+        ],
+
+        if (message.uiAction == 'TRAVEL_PREFERENCES_SETUP') ...[
+          const SizedBox(height: 10),
+          PlanoraFadeInCard(
+            animate: fadeInCards,
+            child: AskAiTravelPreferencesSetupCard(
+              isUnavailable: message.preferencesStatus == 'UNAVAILABLE',
+              isInteractive: showInteractiveControls,
+              onSetTravelPreferences: () =>
+                  onSetTravelPreferences(message.pendingRequestPrompt),
+              onContinueWithoutPreferences: () =>
+                  onContinueWithoutPreferences(message.pendingRequestPrompt),
+            ),
+          ),
+        ],
+
+        if (message.attractions.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          PlanoraFadeInCard(
+            animate: fadeInCards,
+            child: AskAiAttractionListCard(
+              attractions: message.attractions,
+            ),
+          ),
+        ],
+
+        if (message.pricingCards.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          PlanoraFadeInCard(
+            animate: fadeInCards,
+            child: AskAiPricingInquirySection(
+              cards: message.pricingCards,
+            ),
+          ),
+        ],
+
+        if (message.attractions.isEmpty &&
+            message.pricingCards.isEmpty &&
+            message.sources.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          AskAiSourceLinksRow(sources: message.sources),
+        ],
+
+        if (message.destinationRecommendations.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          PlanoraFadeInCard(
+            animate: fadeInCards,
+            child: AskAiDestinationRecommendationsSection(
+              key: ValueKey('dest-recs-${message.id}'),
+              recommendations: message.destinationRecommendations,
+              isInteractive: showInteractiveControls &&
+                  message.uiAction == 'DESTINATION_RECOMMENDATIONS',
+              onSelectDestination: (rec) => onStructuredReply(
+                'I choose ${rec.fullLabel}',
+                {
+                  'selectedDestination': {
+                    'city': rec.city,
+                    'country': rec.country,
+                    if (rec.countryCode.isNotEmpty)
+                      'countryCode': rec.countryCode,
+                    'lat': rec.lat,
+                    'lng': rec.lng,
+                    'destinationCurrency': rec.destinationCurrency,
+                  },
+                },
+              ),
+              onShowMore: () => onStructuredReply(
+                'Show more destination recommendations',
+                const {'destinationAction': 'SHOW_MORE'},
+              ),
+              onRefinePreferences: onRefinePreferences,
+            ),
+          ),
+        ],
+
+        if (showInteractiveControls &&
+            message.uiAction == 'REFINE_PREFERENCES_SELECTOR') ...[
+          const SizedBox(height: 10),
+          AskAiRefinePreferencesCard(
+            key: ValueKey('refine-prefs-card-${message.id}'),
+            prefillHint: message.prefillHint,
+            onConfirm: ({
+              required interests,
+              required tripPreferences,
+              regionPreference,
+            }) {
+              final parts = <String>[
+                if (regionPreference != null) 'Region: $regionPreference',
+                if (interests.isNotEmpty) 'Interests: ${interests.join(', ')}',
+              ];
+              final summary = parts.isNotEmpty
+                  ? 'Updated trip preferences (${parts.join(' · ')})'
+                  : 'Updated trip preferences for recommendations';
+              onStructuredReply(
+                summary,
+                {
+                  'destinationAction': 'REFINE_PREFERENCES',
+                  if (interests.isNotEmpty) 'travelInterests': interests,
+                  'tripPreferences': tripPreferences.toMap(),
+                  'regionPreference': ?regionPreference,
+                },
+              );
+            },
           ),
         ],
 
@@ -1829,10 +3014,12 @@ class _AssistantMessageCard extends StatelessWidget {
             message.uiAction == 'BUDGET_TYPE_SELECTOR') ...[
           const SizedBox(height: 10),
           Wrap(
+            key: const ValueKey('ask-ai-budget-type-selector'),
             spacing: 8,
             runSpacing: 8,
             children: [
               PlanoraButton(
+                key: const ValueKey('ask-ai-budget-per-person-btn'),
                 label: 'Per Person',
                 variant: PlanoraButtonVariant.softAccent,
                 compact: true,
@@ -1842,11 +3029,12 @@ class _AssistantMessageCard extends StatelessWidget {
                 ),
               ),
               PlanoraButton(
-                label: 'Total Group Budget',
+                key: const ValueKey('ask-ai-budget-whole-group-btn'),
+                label: 'Whole Group',
                 variant: PlanoraButtonVariant.secondary,
                 compact: true,
                 onPressed: () => onStructuredReply(
-                  'Total Group Budget',
+                  'Whole Group',
                   {'budgetType': 'TOTAL_GROUP'},
                 ),
               ),
@@ -1903,320 +3091,181 @@ class _AssistantMessageCard extends StatelessWidget {
           ),
         ],
 
-        // Grounded Structured Route Card
+        // Grounded Structured Route Card (verified itinerary + Place-Based Pricing)
         if (message.routeCard != null) ...[
           const SizedBox(height: 10),
-          _StructuredRouteCard(
-            card: message.routeCard!,
-            linkedTripTitle: planningState.linkedTripTitle,
-            applyMode: message.applyMode,
-            isBuilding: isBuildingTrip,
-            onBuild: () => onBuildItinerary(message.routeCard!),
+          PlanoraFadeInCard(
+            animate: fadeInCards,
+            child: _StructuredRouteCard(
+              key: ValueKey('structured-route-card-${message.id}'),
+              card: message.routeCard!,
+              linkedTripTitle: planningState.linkedTripTitle,
+              applyMode: message.applyMode,
+              isBuilding: isBuildingTrip,
+              isReadOnlyLinkedTrip: isReadOnlyLinkedTrip,
+              addedStopKeys: addedStopKeys,
+              onBuild: (selectedStops) =>
+                  onBuildItinerary(message.routeCard!, selectedStops),
+            ),
           ),
         ],
 
-        // Contextual Suggestions
-        if (showInteractiveControls && message.suggestions.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: message.suggestions.map((suggestion) {
-              return ActionChip(
-                label: Text(
-                  suggestion,
-                  style: PlanoraTypography.bodySmall.copyWith(
-                    color: PlanoraColors.inkPrimary,
-                  ),
+        // Contextual Suggestions (semantically deduplicated against uiAction & duplicates)
+        if (showInteractiveControls) ...[
+          Builder(
+            builder: (context) {
+              final visibleSuggestions = _deduplicateAiSuggestions(message);
+              if (visibleSuggestions.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: visibleSuggestions.map((suggestion) {
+                    return ActionChip(
+                      label: Text(
+                        suggestion,
+                        style: PlanoraTypography.bodySmall.copyWith(
+                          color: PlanoraColors.inkPrimary,
+                        ),
+                      ),
+                      backgroundColor: PlanoraColors.surface,
+                      side: const BorderSide(color: PlanoraColors.borderStrong),
+                      onPressed: () => onSuggestionTap(suggestion),
+                    );
+                  }).toList(),
                 ),
-                backgroundColor: PlanoraColors.surface,
-                side: const BorderSide(color: PlanoraColors.borderStrong),
-                onPressed: () => onSuggestionTap(suggestion),
               );
-            }).toList(),
+            },
           ),
+        ],
         ],
       ],
     );
   }
 }
 
-/// Interactive Inline Specific Dates Picker Card (disables past dates & > 30 days).
-class _InlineDateRangePickerCard extends StatefulWidget {
-  const _InlineDateRangePickerCard({required this.onConfirm});
-
-  final void Function(String startYmd, String endYmd, int days) onConfirm;
-
-  @override
-  State<_InlineDateRangePickerCard> createState() =>
-      _InlineDateRangePickerCardState();
+/// Maps any quick-reply / suggestion text to a canonical semantic action key so
+/// functionally equivalent labels ("Total Group", "Total Group Budget", "Whole Group")
+/// never render twice alongside structured interactive controls or duplicate chips.
+String _semanticActionKey(String raw) {
+  final norm = raw.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+  if (norm == 'per person' || norm == 'per pax' || norm == 'each') {
+    return 'BUDGET_TYPE:PER_PERSON';
+  }
+  if (norm == 'whole group' ||
+      norm == 'total group' ||
+      norm == 'total group budget' ||
+      norm == 'for group' ||
+      norm == 'group budget') {
+    return 'BUDGET_TYPE:TOTAL_GROUP';
+  }
+  if (norm == 'specific dates' || norm == 'exact dates') {
+    return 'DATE_MODE:SPECIFIC';
+  }
+  if (norm == 'flexible dates' || norm == 'flexible duration') {
+    return 'DATE_MODE:FLEXIBLE';
+  }
+  if (RegExp(r'^[a-z]{3}$').hasMatch(norm)) {
+    return 'CURRENCY:${norm.toUpperCase()}';
+  }
+  return 'LABEL:$norm';
 }
 
-class _InlineDateRangePickerCardState
-    extends State<_InlineDateRangePickerCard> {
-  DateTime? _start;
-  DateTime? _end;
-  String? _error;
+/// Filters `message.suggestions` to remove any action already provided by
+/// `message.uiAction` as well as any duplicate semantic actions within the list.
+List<String> _deduplicateAiSuggestions(AiChatMessage message) {
+  if (message.suggestions.isEmpty) return const [];
+  final coveredKeys = <String>{};
+  switch (message.uiAction) {
+    case 'BUDGET_TYPE_SELECTOR':
+      coveredKeys.addAll(const [
+        'BUDGET_TYPE:PER_PERSON',
+        'BUDGET_TYPE:TOTAL_GROUP',
+      ]);
+      break;
+    case 'DATE_MODE_SELECTOR':
+    case 'SPECIFIC_DATE_RANGE_PICKER':
+    case 'FLEXIBLE_DURATION_SELECTOR':
+      coveredKeys.addAll(const [
+        'DATE_MODE:SPECIFIC',
+        'DATE_MODE:FLEXIBLE',
+      ]);
+      break;
+    case 'CURRENCY_CONFIRM_SELECTOR':
+      final opts = message.currencyOptions.isNotEmpty
+          ? message.currencyOptions
+          : const ['USD', 'MYR', 'SGD', 'JPY', 'EUR', 'GBP'];
+      for (final code in opts) {
+        coveredKeys.add('CURRENCY:${code.trim().toUpperCase()}');
+      }
+      break;
+    case 'GROUP_SIZE_SELECTOR':
+      coveredKeys.addAll(const [
+        'LABEL:solo',
+        'LABEL:partner / couple',
+        'LABEL:couple',
+        'LABEL:friends',
+        'LABEL:family with kids',
+      ]);
+      break;
+    case 'TRAVEL_INTERESTS_SELECTOR':
+      coveredKeys.addAll(const [
+        'LABEL:culture',
+        'LABEL:food',
+        'LABEL:adventure',
+        'LABEL:nightlife',
+        'LABEL:relaxation',
+      ]);
+      break;
+  }
 
-  Future<void> _pickRange() async {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final range = await showDateRangePicker(
-      context: context,
-      firstDate: today,
-      lastDate: today.add(const Duration(days: 730)),
-      initialDateRange: _start != null && _end != null
-          ? DateTimeRange(start: _start!, end: _end!)
-          : DateTimeRange(
-              start: today.add(const Duration(days: 7)),
-              end: today.add(const Duration(days: 11)),
-            ),
-    );
-    if (range == null || !mounted) return;
-    final days = range.end.difference(range.start).inDays + 1;
-    if (days > 30) {
-      setState(() {
-        _error = 'Trips can be up to 30 days long ($days days selected).';
-      });
-      return;
+  final seen = <String>{...coveredKeys};
+  final result = <String>[];
+  for (final raw in message.suggestions) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) continue;
+    final key = _semanticActionKey(trimmed);
+    if (seen.add(key)) {
+      result.add(trimmed);
     }
-    setState(() {
-      _start = range.start;
-      _end = range.end;
-      _error = null;
-    });
   }
+  return result;
+}
 
-  @override
-  Widget build(BuildContext context) {
-    final fmt = DateFormat('yyyy-MM-dd');
-    final displayFmt = DateFormat('d MMM yyyy');
-    final days = _start != null && _end != null
-        ? _end!.difference(_start!).inDays + 1
-        : null;
-
-    return PlanoraCard(
-      padding: const EdgeInsets.all(14),
-      borderColor: PlanoraColors.accentBorder,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('SPECIFIC TRAVEL DATES', style: PlanoraTypography.monoKicker),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  _start != null && _end != null
-                      ? '${displayFmt.format(_start!)} – ${displayFmt.format(_end!)} ($days ${days == 1 ? "day" : "days"})'
-                      : 'Choose start and end dates (1–30 days)',
-                  style: PlanoraTypography.titleSmall,
-                ),
-              ),
-              PlanoraButton(
-                label: _start == null ? 'Select Dates' : 'Change',
-                icon: LucideIcons.calendar,
-                variant: PlanoraButtonVariant.secondary,
-                compact: true,
-                onPressed: _pickRange,
-              ),
-            ],
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              _error!,
-              style: PlanoraTypography.bodySmall.copyWith(
-                color: PlanoraColors.danger,
-              ),
-            ),
-          ],
-          if (_start != null && _end != null && days != null) ...[
-            const SizedBox(height: 10),
-            PlanoraButton(
-              label: 'Confirm ($days ${days == 1 ? "day" : "days"})',
-              icon: LucideIcons.check,
-              variant: PlanoraButtonVariant.accent,
-              compact: true,
-              onPressed: () => widget.onConfirm(
-                fmt.format(_start!),
-                fmt.format(_end!),
-                days,
-              ),
-            ),
-          ],
-        ],
-      ),
+/// Builds an optional initial [PlanoraDurationSelection] from [TravelPlanningState]
+/// so the shared inline duration picker reflects any previously collected values.
+PlanoraDurationSelection? _initialDurationSelectionFromState(
+  TravelPlanningState state, {
+  required bool preferFlexible,
+}) {
+  if (preferFlexible) {
+    return PlanoraDurationSelection.flexible(
+      days: (state.tripDuration ?? 5).clamp(1, 30),
     );
   }
-}
-
-/// Interactive Inline Flexible Duration Selector Card (1–30 days Slider + Stepper).
-class _InlineFlexibleDurationCard extends StatefulWidget {
-  const _InlineFlexibleDurationCard({
-    required this.initialDays,
-    required this.onConfirm,
-  });
-
-  final int initialDays;
-  final ValueChanged<int> onConfirm;
-
-  @override
-  State<_InlineFlexibleDurationCard> createState() =>
-      _InlineFlexibleDurationCardState();
-}
-
-class _InlineFlexibleDurationCardState
-    extends State<_InlineFlexibleDurationCard> {
-  late int _days;
-
-  @override
-  void initState() {
-    super.initState();
-    _days = widget.initialDays.clamp(1, 30);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PlanoraCard(
-      padding: const EdgeInsets.all(14),
-      borderColor: PlanoraColors.accentBorder,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text('FLEXIBLE DURATION', style: PlanoraTypography.monoKicker),
-              PlanoraStatusTag(
-                label: '$_days ${_days == 1 ? "day" : "days"}',
-                tone: PlanoraTagTone.coral,
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              IconButton(
-                tooltip: 'Decrease days',
-                icon: const Icon(LucideIcons.minus, size: 16),
-                onPressed: _days > 1 ? () => setState(() => _days -= 1) : null,
-              ),
-              Expanded(
-                child: Slider(
-                  min: 1,
-                  max: 30,
-                  divisions: 29,
-                  value: _days.toDouble(),
-                  activeColor: PlanoraColors.accent,
-                  onChanged: (v) => setState(() => _days = v.round()),
-                ),
-              ),
-              IconButton(
-                tooltip: 'Increase days',
-                icon: const Icon(LucideIcons.plus, size: 16),
-                onPressed: _days < 30 ? () => setState(() => _days += 1) : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          PlanoraButton(
-            label: 'Confirm $_days ${_days == 1 ? "day" : "days"}',
-            icon: LucideIcons.check,
-            variant: PlanoraButtonVariant.accent,
-            compact: true,
-            onPressed: () => widget.onConfirm(_days),
-          ),
-        ],
-      ),
+  final parsedStart =
+      state.startDate != null ? DateTime.tryParse(state.startDate!) : null;
+  final parsedEnd =
+      state.endDate != null ? DateTime.tryParse(state.endDate!) : null;
+  if (parsedStart != null && parsedEnd != null) {
+    return PlanoraDurationSelection.specific(
+      startDate: parsedStart,
+      endDate: parsedEnd,
     );
   }
+  return null;
 }
 
-/// Interactive Inline Multi-Select Travel Interests Chips Card (Exact 5 Categories).
-class _InlineInterestChipsCard extends StatefulWidget {
-  const _InlineInterestChipsCard({
-    required this.initialSelected,
-    required this.onConfirm,
-  });
-
-  final List<String> initialSelected;
-  final ValueChanged<List<String>> onConfirm;
-
-  @override
-  State<_InlineInterestChipsCard> createState() =>
-      _InlineInterestChipsCardState();
-}
-
-class _InlineInterestChipsCardState extends State<_InlineInterestChipsCard> {
-  late final Set<String> _selected;
-
-  @override
-  void initState() {
-    super.initState();
-    _selected = Set<String>.from(widget.initialSelected);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PlanoraCard(
-      padding: const EdgeInsets.all(14),
-      borderColor: PlanoraColors.accentBorder,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('SELECT TRAVEL INTERESTS', style: PlanoraTypography.monoKicker),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: kTravelInterestCategories.map((cat) {
-              final active = _selected.contains(cat);
-              return FilterChip(
-                label: Text(cat),
-                selected: active,
-                selectedColor: PlanoraColors.accentSoft,
-                checkmarkColor: PlanoraColors.accentInk,
-                backgroundColor: PlanoraColors.surfaceSecondary,
-                side: BorderSide(
-                  color: active
-                      ? PlanoraColors.accentBorder
-                      : PlanoraColors.borderStrong,
-                ),
-                onSelected: (v) {
-                  setState(() {
-                    if (v) {
-                      _selected.add(cat);
-                    } else {
-                      _selected.remove(cat);
-                    }
-                  });
-                },
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 12),
-          PlanoraButton(
-            label: 'Confirm Interests',
-            icon: LucideIcons.check,
-            variant: PlanoraButtonVariant.accent,
-            compact: true,
-            onPressed: _selected.isEmpty
-                ? null
-                : () => widget.onConfirm(_selected.toList()),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StructuredRouteCard extends StatelessWidget {
+class _StructuredRouteCard extends StatefulWidget {
   const _StructuredRouteCard({
+    super.key,
     required this.card,
     this.linkedTripTitle,
     this.applyMode = 'NEW_TRIP',
     required this.isBuilding,
+    this.isReadOnlyLinkedTrip = false,
+    this.addedStopKeys = const <String>{},
     required this.onBuild,
   });
 
@@ -2224,11 +3273,55 @@ class _StructuredRouteCard extends StatelessWidget {
   final String? linkedTripTitle;
   final String applyMode;
   final bool isBuilding;
-  final VoidCallback onBuild;
+  final bool isReadOnlyLinkedTrip;
+  final Set<String> addedStopKeys;
+  final ValueChanged<List<AiStopDraft>?> onBuild;
+
+  @override
+  State<_StructuredRouteCard> createState() => _StructuredRouteCardState();
+}
+
+class _StructuredRouteCardState extends State<_StructuredRouteCard> {
+  static const int _initialStopPreviewCount = 10;
+  bool _showAllStops = false;
+  final Set<int> _selectedIndices = <int>{};
+
+  bool get _isLinkedSelectionMode =>
+      widget.linkedTripTitle != null && !widget.isReadOnlyLinkedTrip;
+
+  bool _isStopAdded(AiStopDraft stop) =>
+      widget.addedStopKeys.contains(stop.title.trim().toLowerCase());
+
+  void _toggleIndex(int index) {
+    setState(() {
+      if (_selectedIndices.contains(index)) {
+        _selectedIndices.remove(index);
+      } else {
+        _selectedIndices.add(index);
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final summary = card.budgetSummary;
+    final card = widget.card;
+    final visibleCount = _showAllStops
+        ? card.stops.length
+        : (card.stops.length < _initialStopPreviewCount
+            ? card.stops.length
+            : _initialStopPreviewCount);
+
+    final selectableIndices = <int>[
+      for (int i = 0; i < card.stops.length; i++)
+        if (!_isStopAdded(card.stops[i])) i,
+    ];
+    final activeSelectedIndices = <int>{
+      for (final i in _selectedIndices)
+        if (i >= 0 && i < card.stops.length && !_isStopAdded(card.stops[i])) i,
+    };
+    final selectedCount = activeSelectedIndices.length;
+    final allSelectableSelected = selectableIndices.isNotEmpty &&
+        selectedCount == selectableIndices.length;
 
     return PlanoraCard(
       borderColor: PlanoraColors.accentBorder,
@@ -2236,28 +3329,17 @@ class _StructuredRouteCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      card.dateBadgeLabel,
-                      style: PlanoraTypography.monoKicker.copyWith(
-                        color: PlanoraColors.accentInk,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(card.title, style: PlanoraTypography.headlineMedium),
-                  ],
+              Text(
+                card.dateBadgeLabel,
+                style: PlanoraTypography.monoKicker.copyWith(
+                  color: PlanoraColors.accentInk,
                 ),
               ),
-              const SizedBox(width: 8),
-              PlanoraStatusTag(
-                label: 'EST. ${card.formattedBudget}',
-                tone: PlanoraTagTone.coral,
-              ),
+              const SizedBox(height: 3),
+              Text(card.title, style: PlanoraTypography.headlineMedium),
             ],
           ),
 
@@ -2274,49 +3356,6 @@ class _StructuredRouteCard extends StatelessWidget {
                     ),
                   )
                   .toList(),
-            ),
-          ],
-
-          // Smart Currency & Budget Summary (Original + Destination + Remaining + Estimate label)
-          if (summary != null) ...[
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: PlanoraColors.surfaceSecondary,
-                borderRadius: PlanoraRadii.mdBorder,
-                border: Border.all(color: PlanoraColors.border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'BUDGET ESTIMATE (${summary.budgetType == "PER_PERSON" ? "PER PERSON" : "TOTAL GROUP"})',
-                        style: PlanoraTypography.monoTag.copyWith(
-                          color: PlanoraColors.inkSecondary,
-                        ),
-                      ),
-                      const PlanoraStatusTag(
-                        label: 'ESTIMATE ONLY',
-                        tone: PlanoraTagTone.neutral,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Budget: ${summary.userBudgetCurrency} ${summary.userBudgetAmount.toStringAsFixed(0)} · Est. Spend: ${summary.destinationCurrency} ${(summary.estimatedTotalDestinationMinor / 100.0).toStringAsFixed(0)} (${summary.userBudgetCurrency} ${(summary.estimatedTotalUserCurrencyMinor / 100.0).toStringAsFixed(0)})',
-                    style: PlanoraTypography.titleSmall,
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Remaining: ${summary.userBudgetCurrency} ${(summary.remainingUserCurrencyMinor / 100.0).toStringAsFixed(0)} · FX via ${summary.exchangeRateProvider}',
-                    style: PlanoraTypography.bodySmall,
-                  ),
-                ],
-              ),
             ),
           ],
 
@@ -2340,82 +3379,344 @@ class _StructuredRouteCard extends StatelessWidget {
             ),
           ],
 
-          const SizedBox(height: 12),
-          const Divider(height: 1),
-          const SizedBox(height: 10),
-
-          ...card.stops.take(8).map((stop) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 8),
+          if (card.pacingNote != null && card.pacingNote!.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: PlanoraColors.ochreSoft,
+                borderRadius: PlanoraRadii.smBorder,
+                border: Border.all(
+                  color: PlanoraColors.ochre.withValues(alpha: 0.35),
+                ),
+              ),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SizedBox(
-                    width: 78,
-                    child: Text(
-                      stop.dayIndex == 0
-                          ? 'Unscheduled'
-                          : 'Day ${stop.dayIndex} · ${stop.startTime}',
-                      style: PlanoraTypography.monoTag.copyWith(
-                        color: PlanoraColors.inkSecondary,
-                      ),
+                  const Padding(
+                    padding: EdgeInsets.only(top: 1),
+                    child: Icon(
+                      LucideIcons.info,
+                      size: 14,
+                      color: PlanoraColors.ochreInk,
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                stop.title,
-                                style: PlanoraTypography.titleSmall,
-                              ),
-                            ),
-                            if (stop.requiresAdvanceBooking)
-                              const PlanoraStatusTag(
-                                label: 'BOOK AHEAD',
-                                tone: PlanoraTagTone.ochre,
-                              ),
-                          ],
-                        ),
-                        if (stop.note.isNotEmpty)
-                          Text(
-                            stop.note,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: PlanoraTypography.bodySmall,
-                          ),
-                      ],
+                    child: Text(
+                      card.pacingNote!,
+                      style: PlanoraTypography.bodySmall.copyWith(
+                        color: PlanoraColors.ochreInk,
+                      ),
                     ),
                   ),
                 ],
               ),
-            );
-          }),
-          if (card.stops.length > 8)
+            ),
+          ],
+
+          const SizedBox(height: 12),
+          const Divider(height: 1),
+          const SizedBox(height: 10),
+
+          // Selection toolbar for linked trips (Owner & Editor only)
+          if (_isLinkedSelectionMode && card.stops.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              margin: const EdgeInsets.only(bottom: 10),
+              decoration: BoxDecoration(
+                color: PlanoraColors.surfaceSecondary,
+                borderRadius: PlanoraRadii.smBorder,
+                border: Border.all(color: PlanoraColors.border),
+              ),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    selectableIndices.isEmpty
+                        ? 'All ${card.stops.length} activities added'
+                        : '$selectedCount of ${selectableIndices.length} selected',
+                    key: const ValueKey('ai-route-selected-count'),
+                    style: PlanoraTypography.labelLarge.copyWith(
+                      fontSize: 12.5,
+                      color: PlanoraColors.inkPrimary,
+                    ),
+                  ),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      TextButton(
+                        key: const ValueKey('ai-route-select-all-btn'),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: PlanoraColors.accentInk,
+                        ),
+                        onPressed: (widget.isBuilding ||
+                                selectableIndices.isEmpty ||
+                                allSelectableSelected)
+                            ? null
+                            : () => setState(
+                                  () => _selectedIndices
+                                      .addAll(selectableIndices),
+                                ),
+                        child: const Text('Select All'),
+                      ),
+                      TextButton(
+                        key: const ValueKey('ai-route-deselect-all-btn'),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: PlanoraColors.inkSecondary,
+                        ),
+                        onPressed:
+                            (widget.isBuilding || selectedCount == 0)
+                                ? null
+                                : () => setState(_selectedIndices.clear),
+                        child: const Text('Deselect All'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          for (int i = 0; i < visibleCount; i++)
+            Builder(
+              builder: (context) {
+                final stop = card.stops[i];
+                final alreadyAdded =
+                    _isLinkedSelectionMode && _isStopAdded(stop);
+                final isSelected = activeSelectedIndices.contains(i);
+
+                final rowContent = Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_isLinkedSelectionMode) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(top: 10, right: 4),
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: Checkbox(
+                              key: ValueKey('ai-route-stop-checkbox-$i'),
+                              value: alreadyAdded ? true : isSelected,
+                              activeColor: alreadyAdded
+                                  ? PlanoraColors.sageInk
+                                  : PlanoraColors.accent,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                              visualDensity: VisualDensity.compact,
+                              onChanged: (alreadyAdded || widget.isBuilding)
+                                  ? null
+                                  : (_) => _toggleIndex(i),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      PlanoraStopThumbnail(
+                        key: ValueKey(
+                          'route-stop-thumb-${stop.dayIndex}-${stop.title}',
+                        ),
+                        imageUrl: stop.imageUrl,
+                        category: stop.category,
+                        size: 54,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        stop.dayIndex == 0
+                                            ? 'UNSCHEDULED · ${stop.category.toUpperCase()}'
+                                            : 'DAY ${stop.dayIndex} · ${stop.startTime} · ${stop.category.toUpperCase()}',
+                                        style: PlanoraTypography.monoTag
+                                            .copyWith(
+                                          color: PlanoraColors.inkSecondary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        stop.title,
+                                        style: PlanoraTypography.titleSmall,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if (alreadyAdded) ...[
+                                  const SizedBox(width: 6),
+                                  PlanoraStatusTag(
+                                    key: ValueKey('ai-route-stop-added-$i'),
+                                    label: 'Added',
+                                    tone: PlanoraTagTone.sage,
+                                  ),
+                                ] else if (stop.requiresAdvanceBooking) ...[
+                                  const SizedBox(width: 6),
+                                  const PlanoraStatusTag(
+                                    label: 'BOOK AHEAD',
+                                    tone: PlanoraTagTone.ochre,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            if (stop.note.isNotEmpty) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                stop.note,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: PlanoraTypography.bodySmall,
+                              ),
+                            ],
+                            if (stop.pricing != null) ...[
+                              const SizedBox(height: 6),
+                              PlanoraPricingRow(
+                                key: ValueKey('ai-stop-pricing-$i'),
+                                pricing: stop.pricing,
+                                category: stop.category,
+                                compact: true,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+
+                if (_isLinkedSelectionMode && !alreadyAdded) {
+                  return InkWell(
+                    borderRadius: PlanoraRadii.smBorder,
+                    onTap: widget.isBuilding ? null : () => _toggleIndex(i),
+                    child: rowContent,
+                  );
+                }
+                return rowContent;
+              },
+            ),
+          if (card.stops.length > _initialStopPreviewCount)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: Text(
-                '+ ${card.stops.length - 8} more stops included in full itinerary',
-                style: PlanoraTypography.bodySmall,
+              child: TextButton.icon(
+                key: const ValueKey('route-card-toggle-stops-btn'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  foregroundColor: PlanoraColors.accentInk,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: Icon(
+                  _showAllStops
+                      ? LucideIcons.chevronUp
+                      : LucideIcons.chevronDown,
+                  size: 15,
+                ),
+                label: Text(
+                  _showAllStops
+                      ? 'Show fewer stops'
+                      : 'Show all ${card.stops.length} stops (+${card.stops.length - _initialStopPreviewCount} more)',
+                  style: PlanoraTypography.labelLarge.copyWith(
+                    fontSize: 12.5,
+                    color: PlanoraColors.accentInk,
+                  ),
+                ),
+                onPressed: () =>
+                    setState(() => _showAllStops = !_showAllStops),
               ),
             ),
           const SizedBox(height: 6),
-          PlanoraButton(
-            key: const ValueKey('ai-route-apply-btn'),
-            label: linkedTripTitle != null
-                ? (applyMode == 'CHECKLIST'
-                    ? 'Add ${card.stops.length} Ideas to Unscheduled'
-                    : 'Add ${card.stops.length} Activities to "$linkedTripTitle"')
-                : 'Save to Plans (${card.stops.length} Stops)',
-            icon: LucideIcons.route,
-            variant: PlanoraButtonVariant.accent,
-            fullWidth: true,
-            isLoading: isBuilding,
-            onPressed: isBuilding ? null : onBuild,
-          ),
+          if (widget.isReadOnlyLinkedTrip && widget.linkedTripTitle != null)
+            Container(
+              key: const ValueKey('ai-route-viewer-readonly-banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: PlanoraColors.lavenderSoft,
+                borderRadius: PlanoraRadii.mdBorder,
+                border: Border.all(color: PlanoraColors.border),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    LucideIcons.eye,
+                    size: 15,
+                    color: PlanoraColors.lavender,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'View-only access: Only Owners and Editors can apply AI changes to "${widget.linkedTripTitle}".',
+                      style: PlanoraTypography.bodySmall.copyWith(
+                        color: PlanoraColors.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (_isLinkedSelectionMode)
+            PlanoraButton(
+              key: const ValueKey('ai-route-apply-btn'),
+              label: selectableIndices.isEmpty
+                  ? 'All Activities Added'
+                  : (widget.applyMode == 'CHECKLIST'
+                      ? 'Add $selectedCount Selected ${selectedCount == 1 ? 'Idea' : 'Ideas'}'
+                      : 'Add $selectedCount Selected ${selectedCount == 1 ? 'Activity' : 'Activities'}'),
+              loadingLabel: 'Saving...',
+              successLabel: 'Saved!',
+              icon: LucideIcons.route,
+              variant: PlanoraButtonVariant.accent,
+              fullWidth: true,
+              isLoading: widget.isBuilding,
+              onPressed: (widget.isBuilding || selectedCount == 0)
+                  ? null
+                  : () {
+                      final ordered = activeSelectedIndices.toList()..sort();
+                      final chosen = [
+                        for (final idx in ordered) card.stops[idx],
+                      ];
+                      widget.onBuild(chosen);
+                    },
+            )
+          else
+            PlanoraButton(
+              key: const ValueKey('ai-route-apply-btn'),
+              label: 'Save to Plans (${card.stops.length} Stops)',
+              loadingLabel: 'Saving to Plans...',
+              successLabel: 'Saved!',
+              icon: LucideIcons.route,
+              variant: PlanoraButtonVariant.accent,
+              fullWidth: true,
+              isLoading: widget.isBuilding,
+              onPressed: widget.isBuilding ? null : () => widget.onBuild(null),
+            ),
         ],
       ),
     );
@@ -2691,6 +3992,146 @@ class _TripSearchOptionsCardState extends State<_TripSearchOptionsCard> {
                     : null,
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Swipe-left wrapper for Ask AI Conversation History cards, matching My Trips
+/// Swipe-to-Delete UI: hides Delete in normal state, reveals a red circular trash
+/// icon + "Delete" label on swipe left, and never deletes directly on swipe.
+class _SwipeableConversationCard extends StatefulWidget {
+  const _SwipeableConversationCard({
+    super.key,
+    required this.conversationId,
+    required this.isOpen,
+    required this.onOpenChanged,
+    required this.onDeleteTap,
+    required this.child,
+    this.revealBackgroundColor = PlanoraColors.surface,
+  });
+
+  final String conversationId;
+  final bool isOpen;
+  final ValueChanged<bool> onOpenChanged;
+  final VoidCallback onDeleteTap;
+  final Widget child;
+  final Color revealBackgroundColor;
+
+  @override
+  State<_SwipeableConversationCard> createState() =>
+      _SwipeableConversationCardState();
+}
+
+class _SwipeableConversationCardState
+    extends State<_SwipeableConversationCard> {
+  static const double _actionWidth = 88.0;
+  double _dragOffset = 0.0;
+  bool _dragging = false;
+
+  double get _effectiveOffset {
+    if (_dragging) return _dragOffset;
+    return widget.isOpen ? -_actionWidth : 0.0;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final offset = _effectiveOffset;
+    final revealOpacity = (-offset / _actionWidth).clamp(0.0, 1.0);
+
+    return ClipRRect(
+      borderRadius: PlanoraRadii.cardBorder,
+      child: Stack(
+        alignment: Alignment.centerRight,
+        children: [
+          Positioned.fill(
+            child: Container(
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 10),
+              color: widget.revealBackgroundColor,
+              child: IgnorePointer(
+                ignoring: !widget.isOpen && revealOpacity < 0.4,
+                child: Opacity(
+                  opacity: revealOpacity,
+                  child: InkWell(
+                    key: ValueKey('conv-swipe-delete-${widget.conversationId}'),
+                    borderRadius: PlanoraRadii.mdBorder,
+                    onTap: widget.onDeleteTap,
+                    child: SizedBox(
+                      width: 68,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: const BoxDecoration(
+                              color: PlanoraColors.dangerSoft,
+                              shape: BoxShape.circle,
+                            ),
+                            alignment: Alignment.center,
+                            child: const Icon(
+                              LucideIcons.trash2,
+                              size: 16,
+                              color: PlanoraColors.danger,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'Delete',
+                            style: PlanoraTypography.labelLarge.copyWith(
+                              fontSize: 11,
+                              color: PlanoraColors.danger,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          GestureDetector(
+            onHorizontalDragStart: (_) {
+              setState(() {
+                _dragging = true;
+                _dragOffset = widget.isOpen ? -_actionWidth : 0.0;
+              });
+            },
+            onHorizontalDragUpdate: (details) {
+              setState(() {
+                _dragOffset =
+                    (_dragOffset + details.delta.dx).clamp(-_actionWidth, 0.0);
+              });
+            },
+            onHorizontalDragEnd: (details) {
+              final velocity = details.primaryVelocity ?? 0;
+              final shouldOpen =
+                  velocity < -250 || _dragOffset < -(_actionWidth * 0.42);
+              setState(() {
+                _dragging = false;
+                _dragOffset = shouldOpen ? -_actionWidth : 0.0;
+              });
+              widget.onOpenChanged(shouldOpen);
+            },
+            onHorizontalDragCancel: () {
+              setState(() {
+                _dragging = false;
+                _dragOffset = widget.isOpen ? -_actionWidth : 0.0;
+              });
+            },
+            child: AnimatedContainer(
+              duration: _dragging
+                  ? Duration.zero
+                  : const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              transform: Matrix4.translationValues(offset, 0, 0),
+              child: widget.child,
+            ),
           ),
         ],
       ),

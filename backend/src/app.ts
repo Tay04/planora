@@ -23,6 +23,9 @@ import { GeoapifyService } from './services/geo/geoapify.js';
 import { OpenMeteoService } from './services/geo/openMeteo.js';
 import { InviteService } from './services/invites/inviteService.js';
 import { CloudinaryMediaService } from './services/media/cloudinaryService.js';
+import { PlacePriceCache } from './services/pricing/price-cache.js';
+import { PriceResearchService } from './services/pricing/price-research.js';
+import { DeepSeekSearchService } from './services/search/deepseek-search.js';
 
 export interface AppDependencies {
   tokenVerifier?: TokenVerifier;
@@ -33,6 +36,7 @@ export interface AppDependencies {
   phase4Tools?: Phase4AiToolsService;
   inviteService?: InviteService;
   mediaService?: CloudinaryMediaService;
+  priceResearchService?: PriceResearchService;
 }
 
 /**
@@ -76,12 +80,21 @@ export function createApp(deps: AppDependencies = {}) {
   const fxService = deps.fxService ?? new CurrencyExchangeService();
   const inviteService = deps.inviteService ?? new InviteService();
   const mediaService = deps.mediaService ?? new CloudinaryMediaService();
+  const deepSeekSearchService = new DeepSeekSearchService();
+  const priceResearchService =
+    deps.priceResearchService ??
+    new PriceResearchService({
+      searchService: deepSeekSearchService,
+      cache: new PlacePriceCache(),
+    });
   const aiOrchestrator =
     deps.aiOrchestrator ??
     new AiOrchestrator({
       geoapify: geoapifyService,
       fxService,
       openMeteo: openMeteoService,
+      priceResearchService,
+      searchService: deepSeekSearchService,
     });
   const phase4Tools =
     deps.phase4Tools ??
@@ -130,13 +143,14 @@ export function createApp(deps: AppDependencies = {}) {
   app.use('/api/v1/routes', protectedGuard);
   app.use('/api/v1/weather', protectedGuard);
   app.use('/api/v1/ai', protectedGuard);
+  app.use('/api/v1/pricing', protectedGuard);
   app.use('/api/v1/currency', protectedGuard);
   app.use('/api/v1/settlement', protectedGuard);
   app.use('/api/v1/trips', protectedGuard);
   app.use('/api/v1/invites', protectedGuard);
   app.use('/api/v1/media', protectedGuard);
   app.use('/api/v1', createGeoRouter(geoapifyService, openMeteoService));
-  app.use('/api/v1', createAiRouter(aiOrchestrator, phase4Tools));
+  app.use('/api/v1', createAiRouter(aiOrchestrator, phase4Tools, priceResearchService));
   app.use('/api/v1', createCurrencyAndSettlementRouter(fxService));
   app.use('/api/v1', createInviteRouter(inviteService));
   app.use('/api/v1', createMediaRouter(mediaService));

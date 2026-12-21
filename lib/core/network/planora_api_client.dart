@@ -104,6 +104,15 @@ class PlanoraApiClient {
     }
   }
 
+  Future<Map<String, dynamic>> deleteJson(String path) async {
+    try {
+      final response = await _dio.delete<Map<String, dynamic>>(path);
+      return response.data ?? const <String, dynamic>{};
+    } on DioException catch (e) {
+      throw _mapDioError(e);
+    }
+  }
+
   /// Streams newline-delimited JSON (NDJSON) events from `/api/v1/ai/chat/stream`.
   /// Supports real-time backend status progress and immediate cancellation via CancelToken.
   Stream<Map<String, dynamic>> postNdjsonStream(
@@ -167,7 +176,8 @@ class PlanoraApiClient {
         e.type == DioExceptionType.receiveTimeout) {
       return ApiException(
         code: 'NETWORK_UNREACHABLE',
-        message: 'Could not reach the Planora backend server ($baseUrl).',
+        message:
+            'Could not reach the Planora backend server ($baseUrl). Please check your internet connection and try again.',
         retryable: true,
         statusCode: e.response?.statusCode,
       );

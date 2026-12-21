@@ -54,6 +54,7 @@ This directory records every module built across **Phase 0 – Phase 5** using c
   - [01-qa-contrast-and-english-audit.md](./phase-5/01-qa-contrast-and-english-audit.md) — Automated English-only, zero-emoji, zero-Ledger, and WCAG 2.1 AA contrast audit (`15/15` pairs >= `4.90:1`) plus Offline Demo Mode multi-currency fixture polish.
   - [02-deployment-ci-and-android-apk.md](./phase-5/02-deployment-ci-and-android-apk.md) — Render BFF blueprint (`render.yaml`), GitHub Actions multi-OS CI (including macOS iOS `--no-codesign`), Android Release APK (`62.3 MB`), and live Firebase Hosting deploy.
   - [03-phase-5-summary-and-defense-rehearsal.md](./phase-5/03-phase-5-summary-and-defense-rehearsal.md) — Final Phase 0–5 verification matrix and Capstone defense rehearsal checklist.
+  - [04-remove-offline-demo-and-mock-mode.md](./phase-5/04-remove-offline-demo-and-mock-mode.md) — Complete removal of Offline Demo Mode & `AI_MOCK_MODE`, live-only Gemini -> Groq error/retry UX, and test verification.
 
 ## Documentation Rules
 1. Written immediately after each module is built and verified.

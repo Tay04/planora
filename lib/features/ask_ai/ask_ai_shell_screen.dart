@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../core/responsive/planora_breakpoints.dart';
 import '../../core/theme/planora_tokens.dart';
@@ -18,7 +18,7 @@ class AskAiShellScreen extends StatelessWidget {
       description:
           'Trip-linked AI threads stored under Cloud Firestore subcollections so companions share context cleanly.',
       phaseLabel: 'PHASE 2',
-      highlights: ['Thread History', 'Travel Taste Injection'],
+      highlights: ['Thread History', 'Travel Preferences Injection'],
     );
     final chatPane = const PlanoraModuleShellCard(
       icon: LucideIcons.sparkles,

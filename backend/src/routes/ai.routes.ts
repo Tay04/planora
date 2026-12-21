@@ -8,12 +8,15 @@ import {
   parseLinkRequestSchema,
   scanReceiptRequestSchema,
   translatePhotoRequestSchema,
+  visionChatRequestSchema,
   type Phase4AiToolsService,
 } from '../services/ai/phase4Tools.js';
 import {
   aiChatRequestSchema,
   aiGeneratePlanRequestSchema,
 } from '../services/ai/schemas.js';
+import type { PriceResearchService } from '../services/pricing/price-research.js';
+import { researchPricingRequestSchema } from '../services/pricing/pricing-schema.js';
 
 /**
  * AI assistant routes:
@@ -28,6 +31,7 @@ import {
 export function createAiRouter(
   orchestrator: AiOrchestrator,
   phase4Tools?: Phase4AiToolsService,
+  priceResearchService?: PriceResearchService,
 ) {
   const router = Router();
 
@@ -245,6 +249,47 @@ export function createAiRouter(
     }
   });
 
+  router.post('/ai/vision-chat', async (req: AuthenticatedRequest, res, next) => {
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      if (!phase4Tools) {
+        throw new AppError(503, 'VISION_UNAVAILABLE', 'Multimodal AI service is not mounted.');
+      }
+      const parsed = visionChatRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_VISION_CHAT_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid multimodal chat payload.',
+        );
+      }
+      const result = await phase4Tools.analyzeImageChat(
+        parsed.data,
+        abortController.signal,
+      );
+      res.status(200).json({ ok: true, data: result.data, meta: result.meta });
+    } catch (err) {
+      if (err instanceof RequestCancelledError) {
+        if (!res.writableEnded) {
+          res.status(499).json({
+            ok: false,
+            error: {
+              code: 'GENERATION_CANCELLED',
+              message: err.message,
+              retryable: true,
+            },
+          });
+        }
+        return;
+      }
+      next(err);
+    }
+  });
+
   router.post('/ai/parse-link', async (req: AuthenticatedRequest, res, next) => {
     try {
       if (!phase4Tools) {
@@ -281,6 +326,80 @@ export function createAiRouter(
       const result = await phase4Tools.judgeRoute(parsed.data);
       res.status(200).json({ ok: true, data: result.data, meta: result.meta });
     } catch (err) {
+      next(err);
+    }
+  });
+
+  /**
+   * POST /api/v1/pricing/research
+   * Live DeepSeek Search + Fetch place-based pricing lookup with Firestore caching.
+   * Used when adding/replacing stops or updating travel dates in Trip Planning.
+   */
+  router.post('/pricing/research', async (req: AuthenticatedRequest, res, next) => {
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      if (!priceResearchService) {
+        throw new AppError(
+          503,
+          'PRICING_UNAVAILABLE',
+          'Place pricing research service is not mounted.',
+          true,
+        );
+      }
+      const parsed = researchPricingRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          'INVALID_PRICING_REQUEST',
+          parsed.error.issues[0]?.message ?? 'Invalid place pricing request payload.',
+        );
+      }
+
+      const researched = await priceResearchService.researchPlaces(
+        parsed.data.places,
+        { signal: abortController.signal },
+      );
+
+      const results = parsed.data.places.map((item) => {
+        const key = priceResearchService.buildItemKey(item);
+        return {
+          placeId: item.placeId ?? null,
+          placeName: item.placeName,
+          city: item.city,
+          country: item.country,
+          pricing: researched.byKey.get(key) ?? null,
+        };
+      });
+
+      res.status(200).json({
+        ok: true,
+        data: {
+          results,
+          summary: researched.summary,
+        },
+        meta: {
+          provider: 'deepseek-search',
+          usage: priceResearchService.getUsageStats(),
+        },
+      });
+    } catch (err) {
+      if (err instanceof RequestCancelledError) {
+        if (!res.writableEnded) {
+          res.status(499).json({
+            ok: false,
+            error: {
+              code: 'GENERATION_CANCELLED',
+              message: err.message,
+              retryable: true,
+            },
+          });
+        }
+        return;
+      }
       next(err);
     }
   });

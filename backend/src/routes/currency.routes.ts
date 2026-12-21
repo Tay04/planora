@@ -1,7 +1,6 @@
 import { Router } from 'express';
-import { getFirestore } from 'firebase-admin/firestore';
 import { z } from 'zod';
-import { getFirebaseAdminApp } from '../config/firebaseAdmin.js';
+import { getAdminFirestore } from '../config/firebaseAdmin.js';
 import { AppError } from '../middleware/errorHandler.js';
 import type { AuthenticatedRequest } from '../middleware/verifyFirebaseToken.js';
 import {
@@ -124,8 +123,8 @@ export function createCurrencyAndSettlementRouter(fxService: CurrencyExchangeSer
         throw new AppError(400, 'INVALID_TRIP_ID', 'Trip ID is required.');
       }
 
-      const app = getFirebaseAdminApp();
-      if (!app) {
+      const db = getAdminFirestore();
+      if (!db) {
         throw new AppError(
           503,
           'FIREBASE_ADMIN_UNCONFIGURED',
@@ -134,7 +133,6 @@ export function createCurrencyAndSettlementRouter(fxService: CurrencyExchangeSer
         );
       }
 
-      const db = getFirestore(app);
       const tripSnap = await db.collection('trips').doc(tripId).get();
       if (!tripSnap.exists) {
         throw new AppError(404, 'TRIP_NOT_FOUND', 'Trip not found.');

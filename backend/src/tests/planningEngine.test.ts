@@ -268,4 +268,102 @@ describe('Intelligent Travel Information Collection & Validation Engine', () => 
     expect(movedExplicit.state.destinationCurrency).toBe('EUR');
     expect(movedExplicit.state.budgetCurrency).toBe('MYR');
   });
+
+  it('parses natural budget phrases (3k for group, 3k for a group, 3000 for group, 1.5k per person, RM3k for everyone, SGD 2.5k each, Around RM5k total) and asks warm currency follow-up', async () => {
+    const baseState = () => {
+      const s = createEmptyPlanningState('conv-budget-nlu', 'uid-1');
+      s.destination = 'Kuala Lumpur, Malaysia';
+      s.countryCode = 'MY';
+      s.destinationCurrency = 'MYR';
+      s.travelDateMode = 'FLEXIBLE_DURATION';
+      s.tripDuration = 3;
+      s.groupSize = 2;
+      s.currentQuestion = 'budgetAmount';
+      return s;
+    };
+
+    // Row 1-3: "3k for group", "3k for a group", "3000 for group" -> 3000 TOTAL_GROUP + warm currency prompt
+    for (const phrase of ['3k for group', '3k for a group', '3000 for group']) {
+      const res = await evaluateTravelPlanningTurn({
+        request: { prompt: phrase, planningState: baseState(), history: [] },
+        userId: 'uid-1',
+        now: fixedNow,
+      });
+      expect(res.state.budgetAmount).toBe(3000);
+      expect(res.state.budgetType).toBe('TOTAL_GROUP');
+      expect(res.state.budgetCurrency).toBeNull();
+      expect(res.state.currentQuestion).toBe('budgetCurrency');
+      expect(res.uiAction).toBe('CURRENCY_CONFIRM_SELECTOR');
+      expect(res.followUpMessage).toBe(
+        'Got it! Your total group budget is 3,000. Which currency would you like to use?',
+      );
+    }
+
+    // Row 4: "1.5k per person" -> 1500 PER_PERSON + warm currency prompt
+    const pp = await evaluateTravelPlanningTurn({
+      request: { prompt: '1.5k per person', planningState: baseState(), history: [] },
+      userId: 'uid-1',
+      now: fixedNow,
+    });
+    expect(pp.state.budgetAmount).toBe(1500);
+    expect(pp.state.budgetType).toBe('PER_PERSON');
+    expect(pp.state.budgetCurrency).toBeNull();
+    expect(pp.state.currentQuestion).toBe('budgetCurrency');
+    expect(pp.followUpMessage).toBe(
+      'Got it! Your per-person budget is 1,500. Which currency would you like to use?',
+    );
+
+    // Row 5: "RM3k for everyone" -> 3000 MYR TOTAL_GROUP (moves directly to travelInterests!)
+    const rmEveryone = await evaluateTravelPlanningTurn({
+      request: { prompt: 'RM3k for everyone', planningState: baseState(), history: [] },
+      userId: 'uid-1',
+      now: fixedNow,
+    });
+    expect(rmEveryone.state.budgetAmount).toBe(3000);
+    expect(rmEveryone.state.budgetCurrency).toBe('MYR');
+    expect(rmEveryone.state.budgetType).toBe('TOTAL_GROUP');
+    expect(rmEveryone.state.currentQuestion).toBe('travelInterests');
+
+    // Row 6: "SGD 2.5k each" -> 2500 SGD PER_PERSON
+    const sgdEach = await evaluateTravelPlanningTurn({
+      request: { prompt: 'SGD 2.5k each', planningState: baseState(), history: [] },
+      userId: 'uid-1',
+      now: fixedNow,
+    });
+    expect(sgdEach.state.budgetAmount).toBe(2500);
+    expect(sgdEach.state.budgetCurrency).toBe('SGD');
+    expect(sgdEach.state.budgetType).toBe('PER_PERSON');
+    expect(sgdEach.state.currentQuestion).toBe('travelInterests');
+
+    // Row 7: "Around RM5k total" -> 5000 MYR TOTAL_GROUP
+    const aroundTotal = await evaluateTravelPlanningTurn({
+      request: { prompt: 'Around RM5k total', planningState: baseState(), history: [] },
+      userId: 'uid-1',
+      now: fixedNow,
+    });
+    expect(aroundTotal.state.budgetAmount).toBe(5000);
+    expect(aroundTotal.state.budgetCurrency).toBe('MYR');
+    expect(aroundTotal.state.budgetType).toBe('TOTAL_GROUP');
+    expect(aroundTotal.state.currentQuestion).toBe('travelInterests');
+  });
+
+  it('returns ZERO duplicate suggestion chips when uiAction is BUDGET_TYPE_SELECTOR', async () => {
+    const s = createEmptyPlanningState('conv-budget-type-dedup', 'uid-1');
+    s.destination = 'Kuala Lumpur, Malaysia';
+    s.countryCode = 'MY';
+    s.destinationCurrency = 'MYR';
+    s.travelDateMode = 'FLEXIBLE_DURATION';
+    s.tripDuration = 3;
+    s.groupSize = 2;
+    s.currentQuestion = 'budgetAmount';
+
+    const res = await evaluateTravelPlanningTurn({
+      request: { prompt: 'MYR 3000', planningState: s, history: [] },
+      userId: 'uid-1',
+      now: fixedNow,
+    });
+    expect(res.state.currentQuestion).toBe('budgetType');
+    expect(res.uiAction).toBe('BUDGET_TYPE_SELECTOR');
+    expect(res.suggestions).toEqual([]);
+  });
 });

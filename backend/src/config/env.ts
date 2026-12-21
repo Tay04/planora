@@ -14,6 +14,44 @@ const optionalSecret = z
   .optional()
   .transform((value) => value || undefined);
 
+const booleanFlag = (defaultValue: boolean) =>
+  z
+    .string()
+    .trim()
+    .optional()
+    .transform((value) => {
+      if (value === undefined || value === '') return defaultValue;
+      return value.toLowerCase() === 'true' || value === '1';
+    });
+
+const optionalPositiveInt = (defaultValue: number, max = 1_000_000) =>
+  z
+    .string()
+    .trim()
+    .optional()
+    .transform((value) => {
+      if (value === undefined || value === '') return defaultValue;
+      const num = Number(value);
+      if (!Number.isInteger(num) || num < 1 || num > max) {
+        return defaultValue;
+      }
+      return num;
+    });
+
+const optionalPositiveNumber = (defaultValue: number, max = 10_000) =>
+  z
+    .string()
+    .trim()
+    .optional()
+    .transform((value) => {
+      if (value === undefined || value === '') return defaultValue;
+      const num = Number(value);
+      if (!Number.isFinite(num) || num <= 0 || num > max) {
+        return defaultValue;
+      }
+      return num;
+    });
+
 const envSchema = z.object({
   // Server configuration
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -25,12 +63,6 @@ const envSchema = z.object({
   CORS_ORIGIN: z
     .string()
     .default('http://localhost:8080,http://localhost:3000'),
-
-  // AI mock mode
-  AI_MOCK_MODE: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((value) => value === 'true'),
 
   // Phase 1 — Firebase Admin SDK
   FIREBASE_PROJECT_ID: optionalSecret,
@@ -52,6 +84,24 @@ const envSchema = z.object({
   CLOUDINARY_CLOUD_NAME: optionalSecret,
   CLOUDINARY_API_KEY: optionalSecret,
   CLOUDINARY_API_SECRET: optionalSecret,
+
+  // Phase 5 — DeepSeek Official Search & Fetch API + Place Pricing Cache
+  DEEPSEEK_API_KEY: optionalSecret,
+  DEEPSEEK_BASE_URL: z
+    .string()
+    .trim()
+    .url()
+    .default('https://api.deepseek.com'),
+  DEEPSEEK_SEARCH_ENABLED: booleanFlag(true),
+  PRICE_CACHE_ENABLED: booleanFlag(true),
+  PRICE_CACHE_TTL_HOURS: optionalPositiveInt(24, 720),
+  PRICE_FREE_CACHE_TTL_HOURS: optionalPositiveInt(168, 2160),
+  SEARCH_MAX_RESULTS: optionalPositiveInt(5, 20),
+  SEARCH_MAX_CONCURRENCY: optionalPositiveInt(3, 10),
+  SEARCH_TIMEOUT_MS: optionalPositiveInt(15000, 60000),
+  SEARCH_DAILY_LIMIT: optionalPositiveInt(2000, 100000),
+  FETCH_DAILY_LIMIT: optionalPositiveInt(400, 50000),
+  SEARCH_MAX_COST_USD: optionalPositiveNumber(2.0, 1000),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -75,11 +125,7 @@ export const env = {
 };
 
 // Validate AI service availability
-if (
-  !env.AI_MOCK_MODE &&
-  !env.GEMINI_API_KEY &&
-  !env.GROQ_API_KEY
-) {
+if (!env.GEMINI_API_KEY && !env.GROQ_API_KEY) {
   console.warn(
     '[AI] No Gemini or Groq API key configured.'
   );
@@ -90,7 +136,6 @@ if (
 console.log('[Environment Configuration]', {
   PORT: env.PORT,
   NODE_ENV: env.NODE_ENV,
-  AI_MOCK_MODE: env.AI_MOCK_MODE,
 
   FIREBASE_PROJECT_ID: env.FIREBASE_PROJECT_ID,
 
@@ -117,4 +162,16 @@ console.log('[Environment Configuration]', {
 
   CLOUDINARY_API_SECRET:
     Boolean(env.CLOUDINARY_API_SECRET),
+
+  DEEPSEEK_API_KEY: Boolean(env.DEEPSEEK_API_KEY),
+  DEEPSEEK_SEARCH_ENABLED: env.DEEPSEEK_SEARCH_ENABLED,
+  PRICE_CACHE_ENABLED: env.PRICE_CACHE_ENABLED,
+  PRICE_CACHE_TTL_HOURS: env.PRICE_CACHE_TTL_HOURS,
+  PRICE_FREE_CACHE_TTL_HOURS: env.PRICE_FREE_CACHE_TTL_HOURS,
+  SEARCH_MAX_RESULTS: env.SEARCH_MAX_RESULTS,
+  SEARCH_MAX_CONCURRENCY: env.SEARCH_MAX_CONCURRENCY,
+  SEARCH_TIMEOUT_MS: env.SEARCH_TIMEOUT_MS,
+  SEARCH_DAILY_LIMIT: env.SEARCH_DAILY_LIMIT,
+  FETCH_DAILY_LIMIT: env.FETCH_DAILY_LIMIT,
+  SEARCH_MAX_COST_USD: env.SEARCH_MAX_COST_USD,
 });

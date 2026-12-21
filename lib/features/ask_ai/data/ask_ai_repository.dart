@@ -1,4 +1,4 @@
-import 'dart:async';
+import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:dio/dio.dart';
 import 'package:intl/intl.dart';
@@ -19,6 +19,153 @@ class AiProgressUpdate {
 
   final String status;
   final String message;
+}
+
+/// AI pre-selection suggestion derived from Profile Travel Preferences.
+/// Always requires explicit user confirmation before committing to trip state.
+class AiPrefillHint {
+  const AiPrefillHint({
+    this.source = 'NONE',
+    this.reason = '',
+    this.suggestedGroupSize,
+    this.suggestedCompanionLabel,
+    this.suggestedCompanionLabels = const [],
+    this.suggestedInterests = const [],
+    this.suggestedSurprises = const [],
+    this.suggestedAvoidances = const [],
+    this.suggestedSpecialNeeds = const [],
+  });
+
+  final String source; // 'PROFILE' | 'AI_CONTEXT' | 'NONE'
+  final String reason;
+  final int? suggestedGroupSize;
+  final String? suggestedCompanionLabel;
+  final List<String> suggestedCompanionLabels;
+  final List<String> suggestedInterests;
+  final List<String> suggestedSurprises;
+  final List<String> suggestedAvoidances;
+  final List<String> suggestedSpecialNeeds;
+
+  bool get hasProfileSuggestions =>
+      source == 'PROFILE' &&
+      (suggestedGroupSize != null ||
+          suggestedCompanionLabel != null ||
+          suggestedCompanionLabels.isNotEmpty ||
+          suggestedInterests.isNotEmpty ||
+          suggestedSurprises.isNotEmpty ||
+          suggestedAvoidances.isNotEmpty ||
+          suggestedSpecialNeeds.isNotEmpty);
+
+  factory AiPrefillHint.fromMap(Map<String, dynamic> map) {
+    final labels = List<String>.from(
+      map['suggestedCompanionLabels'] ?? const <String>[],
+    );
+    final single = map['suggestedCompanionLabel'] as String?;
+    return AiPrefillHint(
+      source: (map['source'] as String?) ?? 'NONE',
+      reason: (map['reason'] as String?) ?? '',
+      suggestedGroupSize: (map['suggestedGroupSize'] as num?)?.toInt(),
+      suggestedCompanionLabel: single,
+      suggestedCompanionLabels: labels.isNotEmpty
+          ? labels
+          : (single != null ? [single] : const []),
+      suggestedInterests:
+          List<String>.from(map['suggestedInterests'] ?? const <String>[]),
+      suggestedSurprises:
+          List<String>.from(map['suggestedSurprises'] ?? const <String>[]),
+      suggestedAvoidances:
+          List<String>.from(map['suggestedAvoidances'] ?? const <String>[]),
+      suggestedSpecialNeeds:
+          List<String>.from(map['suggestedSpecialNeeds'] ?? const <String>[]),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'source': source,
+        'reason': reason,
+        if (suggestedGroupSize != null)
+          'suggestedGroupSize': suggestedGroupSize,
+        if (suggestedCompanionLabel != null)
+          'suggestedCompanionLabel': suggestedCompanionLabel,
+        'suggestedCompanionLabels': suggestedCompanionLabels,
+        'suggestedInterests': suggestedInterests,
+        'suggestedSurprises': suggestedSurprises,
+        'suggestedAvoidances': suggestedAvoidances,
+        'suggestedSpecialNeeds': suggestedSpecialNeeds,
+      };
+}
+
+/// Grounded city recommendation card returned by Ask AI when recommending destinations.
+class AiDestinationRecommendation {
+  const AiDestinationRecommendation({
+    required this.city,
+    required this.country,
+    this.countryCode = '',
+    this.destinationCurrency = 'USD',
+    this.lat = 0,
+    this.lng = 0,
+    this.imageUrl,
+    this.interestTags = const [],
+    this.highlights = const [],
+    required this.whyRecommended,
+    this.popularAttractions = const [],
+    required this.bestTimeToVisit,
+    this.estimatedBudgetRange,
+  });
+
+  final String city;
+  final String country;
+  final String countryCode;
+  final String destinationCurrency;
+  final double lat;
+  final double lng;
+  final String? imageUrl;
+  final List<String> interestTags;
+  final List<String> highlights;
+  final String whyRecommended;
+  final List<String> popularAttractions;
+  final String bestTimeToVisit;
+  final String? estimatedBudgetRange;
+
+  String get fullLabel =>
+      country.isEmpty || city.toLowerCase() == country.toLowerCase()
+          ? city
+          : '$city, $country';
+
+  factory AiDestinationRecommendation.fromMap(Map<String, dynamic> map) {
+    return AiDestinationRecommendation(
+      city: (map['city'] as String?) ?? '',
+      country: (map['country'] as String?) ?? '',
+      countryCode: (map['countryCode'] as String?) ?? '',
+      destinationCurrency: (map['destinationCurrency'] as String?) ?? 'USD',
+      lat: (map['lat'] as num?)?.toDouble() ?? 0,
+      lng: (map['lng'] as num?)?.toDouble() ?? 0,
+      imageUrl: map['imageUrl'] as String?,
+      interestTags: List<String>.from(map['interestTags'] ?? const <String>[]),
+      highlights: List<String>.from(map['highlights'] ?? const <String>[]),
+      whyRecommended: (map['whyRecommended'] as String?) ?? '',
+      popularAttractions:
+          List<String>.from(map['popularAttractions'] ?? const <String>[]),
+      bestTimeToVisit: (map['bestTimeToVisit'] as String?) ?? '',
+      estimatedBudgetRange: map['estimatedBudgetRange'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'city': city,
+        'country': country,
+        'countryCode': countryCode,
+        'destinationCurrency': destinationCurrency,
+        'lat': lat,
+        'lng': lng,
+        'imageUrl': imageUrl,
+        'interestTags': interestTags,
+        'highlights': highlights,
+        'whyRecommended': whyRecommended,
+        'popularAttractions': popularAttractions,
+        'bestTimeToVisit': bestTimeToVisit,
+        'estimatedBudgetRange': estimatedBudgetRange,
+      };
 }
 
 /// Structured Travel Planning State synced with Express BFF & Firestore per conversation.
@@ -49,6 +196,8 @@ class TravelPlanningState {
     this.budgetInUSD,
     this.travelInterests = const [],
     this.additionalPreferences = const [],
+    this.tripPreferences,
+    this.recommendedDestinations = const [],
     this.missingFields = const [],
     this.currentQuestion,
     this.validationStatus = 'PENDING',
@@ -80,6 +229,8 @@ class TravelPlanningState {
   final double? budgetInUSD;
   final List<String> travelInterests;
   final List<String> additionalPreferences;
+  final TravelTaste? tripPreferences;
+  final List<String> recommendedDestinations;
   final List<String> missingFields;
   final String? currentQuestion;
   final String validationStatus;
@@ -183,6 +334,8 @@ class TravelPlanningState {
     List<String>? existingStopTitles,
     List<String>? travelInterests,
     List<String>? additionalPreferences,
+    TravelTaste? tripPreferences,
+    List<String>? recommendedDestinations,
   }) {
     return TravelPlanningState(
       conversationId: conversationId,
@@ -211,6 +364,9 @@ class TravelPlanningState {
       travelInterests: travelInterests ?? this.travelInterests,
       additionalPreferences:
           additionalPreferences ?? this.additionalPreferences,
+      tripPreferences: tripPreferences ?? this.tripPreferences,
+      recommendedDestinations:
+          recommendedDestinations ?? this.recommendedDestinations,
       missingFields: missingFields,
       currentQuestion: currentQuestion,
       validationStatus: validationStatus,
@@ -249,6 +405,11 @@ class TravelPlanningState {
       travelInterests: List<String>.from(map['travelInterests'] ?? const []),
       additionalPreferences:
           List<String>.from(map['additionalPreferences'] ?? const []),
+      tripPreferences: map['tripPreferences'] is Map<String, dynamic>
+          ? TravelTaste.fromMap(map['tripPreferences'] as Map<String, dynamic>)
+          : null,
+      recommendedDestinations:
+          List<String>.from(map['recommendedDestinations'] ?? const []),
       missingFields: List<String>.from(map['missingFields'] ?? const []),
       currentQuestion: map['currentQuestion'] as String?,
       validationStatus: (map['validationStatus'] as String?) ?? 'PENDING',
@@ -283,6 +444,8 @@ class TravelPlanningState {
         'budgetInUSD': budgetInUSD,
         'travelInterests': travelInterests,
         'additionalPreferences': additionalPreferences,
+        'tripPreferences': tripPreferences?.toMap(),
+        'recommendedDestinations': recommendedDestinations,
         'missingFields': missingFields,
         'currentQuestion': currentQuestion,
         'validationStatus': validationStatus,
@@ -304,6 +467,8 @@ class AiStopDraft {
     required this.estimatedCostMinor,
     this.estimatedCostUsd = 0,
     this.requiresAdvanceBooking = false,
+    this.imageUrl,
+    this.pricing,
     this.transitToNext,
   });
 
@@ -319,10 +484,13 @@ class AiStopDraft {
   final int estimatedCostMinor;
   final double estimatedCostUsd;
   final bool requiresAdvanceBooking;
+  final String? imageUrl;
+  final PlacePricing? pricing;
   final TransitInfo? transitToNext;
 
   factory AiStopDraft.fromMap(Map<String, dynamic> map) {
     final transit = map['transitToNext'] as Map<String, dynamic>?;
+    final pricingMap = map['pricing'] as Map<String, dynamic>?;
     return AiStopDraft(
       dayIndex: (map['dayIndex'] as num?)?.toInt() ?? 1,
       title: (map['title'] as String?) ?? 'Stop',
@@ -336,6 +504,8 @@ class AiStopDraft {
       estimatedCostMinor: (map['estimatedCostMinor'] as num?)?.toInt() ?? 0,
       estimatedCostUsd: (map['estimatedCostUsd'] as num?)?.toDouble() ?? 0,
       requiresAdvanceBooking: (map['requiresAdvanceBooking'] as bool?) ?? false,
+      imageUrl: map['imageUrl'] as String?,
+      pricing: pricingMap != null ? PlacePricing.fromMap(pricingMap) : null,
       transitToNext: transit != null ? TransitInfo.fromMap(transit) : null,
     );
   }
@@ -353,6 +523,8 @@ class AiStopDraft {
         'estimatedCostMinor': estimatedCostMinor,
         'estimatedCostUsd': estimatedCostUsd,
         'requiresAdvanceBooking': requiresAdvanceBooking,
+        if (imageUrl != null) 'imageUrl': imageUrl,
+        if (pricing != null) 'pricing': pricing!.toMap(),
         if (transitToNext != null) 'transitToNext': transitToNext!.toMap(),
       };
 }
@@ -448,6 +620,7 @@ class AiRouteCard {
     this.budgetSummary,
     this.weatherNotice,
     this.dateFlexibilityNote,
+    this.pacingNote,
     required this.highlights,
     required this.stops,
   });
@@ -467,6 +640,7 @@ class AiRouteCard {
   final AiBudgetSummary? budgetSummary;
   final String? weatherNotice;
   final String? dateFlexibilityNote;
+  final String? pacingNote;
   final List<String> highlights;
   final List<AiStopDraft> stops;
 
@@ -512,6 +686,7 @@ class AiRouteCard {
           summaryMap != null ? AiBudgetSummary.fromMap(summaryMap) : null,
       weatherNotice: map['weatherNotice'] as String?,
       dateFlexibilityNote: map['dateFlexibilityNote'] as String?,
+      pacingNote: map['pacingNote'] as String?,
       highlights: List<String>.from(map['highlights'] ?? const <String>[]),
       stops: rawStops
           .whereType<Map<String, dynamic>>()
@@ -536,8 +711,117 @@ class AiRouteCard {
         if (budgetSummary != null) 'budgetSummary': budgetSummary!.toMap(),
         'weatherNotice': weatherNotice,
         'dateFlexibilityNote': dateFlexibilityNote,
+        if (pacingNote != null) 'pacingNote': pacingNote,
         'highlights': highlights,
         'stops': stops.map((s) => s.toMap()).toList(),
+      };
+}
+
+class AiSourceLink {
+  const AiSourceLink({
+    required this.title,
+    required this.url,
+    this.siteName,
+  });
+
+  final String title;
+  final String url;
+  final String? siteName;
+
+  factory AiSourceLink.fromMap(Map<String, dynamic> map) {
+    return AiSourceLink(
+      title: (map['title'] as String?)?.trim() ?? 'Official Source',
+      url: (map['url'] as String?)?.trim() ?? '',
+      siteName: (map['siteName'] as String?)?.trim(),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'title': title,
+        'url': url,
+        if (siteName != null && siteName!.isNotEmpty) 'siteName': siteName,
+      };
+}
+
+class AiAttractionItem {
+  const AiAttractionItem({
+    required this.name,
+    required this.location,
+    required this.description,
+    this.category = 'Attraction',
+    this.sourceUrl,
+    this.sourceName,
+    this.verified = false,
+  });
+
+  final String name;
+  final String location;
+  final String description;
+  final String category;
+  final String? sourceUrl;
+  final String? sourceName;
+  final bool verified;
+
+  factory AiAttractionItem.fromMap(Map<String, dynamic> map) {
+    return AiAttractionItem(
+      name: (map['name'] as String?)?.trim() ?? 'Attraction',
+      location: (map['location'] as String?)?.trim() ?? '',
+      description: (map['description'] as String?)?.trim() ?? '',
+      category: (map['category'] as String?)?.trim().isNotEmpty == true
+          ? (map['category'] as String).trim()
+          : 'Attraction',
+      sourceUrl: (map['sourceUrl'] as String?)?.trim(),
+      sourceName: (map['sourceName'] as String?)?.trim(),
+      verified: (map['verified'] as bool?) ?? false,
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'name': name,
+        'location': location,
+        'description': description,
+        'category': category,
+        if (sourceUrl != null && sourceUrl!.isNotEmpty) 'sourceUrl': sourceUrl,
+        if (sourceName != null && sourceName!.isNotEmpty)
+          'sourceName': sourceName,
+        'verified': verified,
+      };
+}
+
+class AiPricingCardItem {
+  const AiPricingCardItem({
+    required this.placeName,
+    this.city = '',
+    this.country = '',
+    required this.pricing,
+  });
+
+  final String placeName;
+  final String city;
+  final String country;
+  final PlacePricing pricing;
+
+  String get locationLabel {
+    if (city.isNotEmpty && country.isNotEmpty) return '$city, $country';
+    if (city.isNotEmpty) return city;
+    return country;
+  }
+
+  factory AiPricingCardItem.fromMap(Map<String, dynamic> map) {
+    final pricingMap = map['pricing'] as Map<String, dynamic>? ?? const {};
+    return AiPricingCardItem(
+      placeName: (map['placeName'] as String?)?.trim() ?? 'Place',
+      city: (map['city'] as String?)?.trim() ?? '',
+      country: (map['country'] as String?)?.trim() ?? '',
+      pricing: PlacePricing.fromMap(pricingMap),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'placeName': placeName,
+        'city': city,
+        'country': country,
+        'pricing': pricing.toMap(),
       };
 }
 
@@ -551,11 +835,21 @@ class AiChatMessage {
     this.uiAction = 'NONE',
     this.currencyOptions = const [],
     this.experienceOptions = const [],
+    this.prefillHint,
+    this.destinationRecommendations = const [],
+    this.attractions = const [],
+    this.pricingCards = const [],
+    this.sources = const [],
+    this.intent,
+    this.responseType,
+    this.preferencesStatus,
+    this.pendingRequestPrompt,
     this.applyMode = 'NEW_TRIP',
     this.routeCard,
     this.provider,
-    this.isMock = false,
     this.fallbackUsed = false,
+    this.imageUrl,
+    this.localImageBytes,
   });
 
   final String id;
@@ -566,11 +860,21 @@ class AiChatMessage {
   final String uiAction;
   final List<String> currencyOptions;
   final List<String> experienceOptions;
+  final AiPrefillHint? prefillHint;
+  final List<AiDestinationRecommendation> destinationRecommendations;
+  final List<AiAttractionItem> attractions;
+  final List<AiPricingCardItem> pricingCards;
+  final List<AiSourceLink> sources;
+  final String? intent;
+  final String? responseType;
+  final String? preferencesStatus;
+  final String? pendingRequestPrompt;
   final String applyMode; // 'NEW_TRIP' | 'SCHEDULE' | 'CHECKLIST'
   final AiRouteCard? routeCard;
   final String? provider;
-  final bool isMock;
   final bool fallbackUsed;
+  final String? imageUrl;
+  final Uint8List? localImageBytes;
 
   bool get isUser => role == 'user';
 
@@ -582,6 +886,12 @@ class AiChatMessage {
             ? DateTime.tryParse(rawCreated) ?? DateTime.now()
             : DateTime.now());
     final cardMap = map['routeCard'] as Map<String, dynamic>?;
+    final prefillMap = map['prefillHint'] as Map<String, dynamic>?;
+    final rawRecs =
+        map['destinationRecommendations'] as List<dynamic>? ?? const [];
+    final rawAttractions = map['attractions'] as List<dynamic>? ?? const [];
+    final rawPricingCards = map['pricingCards'] as List<dynamic>? ?? const [];
+    final rawSources = map['sources'] as List<dynamic>? ?? const [];
     return AiChatMessage(
       id: (map['id'] as String?) ?? '',
       role: (map['role'] as String?) ?? 'assistant',
@@ -592,11 +902,34 @@ class AiChatMessage {
       currencyOptions: List<String>.from(map['currencyOptions'] ?? const []),
       experienceOptions:
           List<String>.from(map['experienceOptions'] ?? const []),
+      prefillHint:
+          prefillMap != null ? AiPrefillHint.fromMap(prefillMap) : null,
+      destinationRecommendations: rawRecs
+          .whereType<Map<String, dynamic>>()
+          .map(AiDestinationRecommendation.fromMap)
+          .toList(),
+      attractions: rawAttractions
+          .whereType<Map<String, dynamic>>()
+          .map(AiAttractionItem.fromMap)
+          .toList(),
+      pricingCards: rawPricingCards
+          .whereType<Map<String, dynamic>>()
+          .map(AiPricingCardItem.fromMap)
+          .toList(),
+      sources: rawSources
+          .whereType<Map<String, dynamic>>()
+          .map(AiSourceLink.fromMap)
+          .where((s) => s.url.isNotEmpty)
+          .toList(),
+      intent: map['intent'] as String?,
+      responseType: map['responseType'] as String?,
+      preferencesStatus: map['preferencesStatus'] as String?,
+      pendingRequestPrompt: map['pendingRequestPrompt'] as String?,
       applyMode: (map['applyMode'] as String?) ?? 'NEW_TRIP',
       routeCard: cardMap != null ? AiRouteCard.fromMap(cardMap) : null,
       provider: map['provider'] as String?,
-      isMock: (map['isMock'] as bool?) ?? false,
       fallbackUsed: (map['fallbackUsed'] as bool?) ?? false,
+      imageUrl: map['imageUrl'] as String?,
     );
   }
 
@@ -610,10 +943,25 @@ class AiChatMessage {
         'currencyOptions': currencyOptions,
         if (experienceOptions.isNotEmpty)
           'experienceOptions': experienceOptions,
+        if (prefillHint != null) 'prefillHint': prefillHint!.toMap(),
+        if (destinationRecommendations.isNotEmpty)
+          'destinationRecommendations':
+              destinationRecommendations.map((d) => d.toMap()).toList(),
+        if (attractions.isNotEmpty)
+          'attractions': attractions.map((a) => a.toMap()).toList(),
+        if (pricingCards.isNotEmpty)
+          'pricingCards': pricingCards.map((p) => p.toMap()).toList(),
+        if (sources.isNotEmpty)
+          'sources': sources.map((s) => s.toMap()).toList(),
+        if (intent != null) 'intent': intent,
+        if (responseType != null) 'responseType': responseType,
+        if (preferencesStatus != null) 'preferencesStatus': preferencesStatus,
+        if (pendingRequestPrompt != null)
+          'pendingRequestPrompt': pendingRequestPrompt,
         if (applyMode != 'NEW_TRIP') 'applyMode': applyMode,
         if (routeCard != null) 'routeCard': routeCard!.toMap(),
+        if (imageUrl != null && imageUrl!.isNotEmpty) 'imageUrl': imageUrl,
         'provider': provider,
-        'isMock': isMock,
         'fallbackUsed': fallbackUsed,
       };
 }
@@ -733,57 +1081,6 @@ class FirestoreAiConversationRepository implements AiConversationRepository {
   }
 }
 
-/// Isolated in-memory conversation store used ONLY in explicit Offline Demo Mode.
-/// Also starts completely empty (`[]`) — never pre-populates default conversations!
-class OfflineDemoAiConversationRepository implements AiConversationRepository {
-  final Map<String, List<AiConversation>> _byUser = {};
-  final _controller = StreamController<String>.broadcast();
-
-  List<AiConversation> _listFor(String uid) {
-    final list = List<AiConversation>.from(_byUser[uid] ?? const []);
-    list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    return list;
-  }
-
-  @override
-  Stream<List<AiConversation>> watchConversations(String uid) {
-    late final StreamController<List<AiConversation>> out;
-    StreamSubscription<String>? sub;
-    out = StreamController<List<AiConversation>>(
-      onListen: () {
-        out.add(_listFor(uid));
-        sub = _controller.stream.listen((changedUid) {
-          if (changedUid == uid && !out.isClosed) {
-            out.add(_listFor(uid));
-          }
-        });
-      },
-      onCancel: () async {
-        await sub?.cancel();
-      },
-    );
-    return out.stream;
-  }
-
-  @override
-  Future<void> saveConversation(String uid, AiConversation conversation) async {
-    final list = _byUser.putIfAbsent(uid, () => []);
-    final idx = list.indexWhere((c) => c.id == conversation.id);
-    if (idx == -1) {
-      list.insert(0, conversation);
-    } else {
-      list[idx] = conversation;
-    }
-    _controller.add(uid);
-  }
-
-  @override
-  Future<void> deleteConversation(String uid, String conversationId) async {
-    _byUser[uid]?.removeWhere((c) => c.id == conversationId);
-    _controller.add(uid);
-  }
-}
-
 abstract class AskAiRepository {
   Future<AiTurnResult> sendMessage({
     required String conversationId,
@@ -792,7 +1089,13 @@ abstract class AskAiRepository {
     TravelTaste? travelTaste,
     List<AiChatMessage> history = const [],
     Map<String, dynamic>? structuredSelection,
+    AiRouteCard? currentRouteCard,
     void Function(AiProgressUpdate update)? onProgress,
+    CancelToken? cancelToken,
+  });
+
+  Future<Map<String, PlacePricing>> researchPlacePricing({
+    required List<Map<String, dynamic>> places,
     CancelToken? cancelToken,
   });
 }
@@ -812,6 +1115,7 @@ class LiveAskAiRepository implements AskAiRepository {
     TravelTaste? travelTaste,
     List<AiChatMessage> history = const [],
     Map<String, dynamic>? structuredSelection,
+    AiRouteCard? currentRouteCard,
     void Function(AiProgressUpdate update)? onProgress,
     CancelToken? cancelToken,
   }) async {
@@ -825,6 +1129,27 @@ class LiveAskAiRepository implements AskAiRepository {
           .map((m) => {'role': m.role, 'text': m.text})
           .toList(),
       'structuredSelection': ?structuredSelection,
+      if (currentRouteCard != null)
+        'currentRouteCard': {
+          'title': currentRouteCard.title,
+          'city': currentRouteCard.city,
+          'country': currentRouteCard.country,
+          'days': currentRouteCard.days,
+          'currency': currentRouteCard.currency,
+          'stops': currentRouteCard.stops
+              .map(
+                (s) => {
+                  'dayIndex': s.dayIndex,
+                  'title': s.title,
+                  'category': s.category,
+                  'startTime': s.startTime,
+                  'endTime': s.endTime,
+                  'note': s.note,
+                  'estimatedCostUsd': s.estimatedCostUsd,
+                },
+              )
+              .toList(),
+        },
     };
 
     Map<String, dynamic>? finalResult;
@@ -871,6 +1196,12 @@ class LiveAskAiRepository implements AskAiRepository {
     final data = json['data'] as Map<String, dynamic>? ?? const {};
     final meta = json['meta'] as Map<String, dynamic>? ?? const {};
     final cardMap = data['routeCard'] as Map<String, dynamic>?;
+    final prefillMap = data['prefillHint'] as Map<String, dynamic>?;
+    final rawRecs =
+        data['destinationRecommendations'] as List<dynamic>? ?? const [];
+    final rawAttractions = data['attractions'] as List<dynamic>? ?? const [];
+    final rawPricingCards = data['pricingCards'] as List<dynamic>? ?? const [];
+    final rawSources = data['sources'] as List<dynamic>? ?? const [];
     final updatedState = TravelPlanningState.fromMap(
       data['planningState'] as Map<String, dynamic>?,
     );
@@ -885,633 +1216,62 @@ class LiveAskAiRepository implements AskAiRepository {
       uiAction: (data['uiAction'] as String?) ?? 'NONE',
       currencyOptions:
           List<String>.from(data['currencyOptions'] ?? const <String>[]),
+      prefillHint:
+          prefillMap != null ? AiPrefillHint.fromMap(prefillMap) : null,
+      destinationRecommendations: rawRecs
+          .whereType<Map<String, dynamic>>()
+          .map(AiDestinationRecommendation.fromMap)
+          .toList(),
+      attractions: rawAttractions
+          .whereType<Map<String, dynamic>>()
+          .map(AiAttractionItem.fromMap)
+          .toList(),
+      pricingCards: rawPricingCards
+          .whereType<Map<String, dynamic>>()
+          .map(AiPricingCardItem.fromMap)
+          .toList(),
+      sources: rawSources
+          .whereType<Map<String, dynamic>>()
+          .map(AiSourceLink.fromMap)
+          .where((s) => s.url.isNotEmpty)
+          .toList(),
+      intent: data['intent'] as String?,
+      responseType: data['responseType'] as String?,
+      preferencesStatus: data['preferencesStatus'] as String?,
+      pendingRequestPrompt: data['pendingRequestPrompt'] as String?,
       routeCard: cardMap != null ? AiRouteCard.fromMap(cardMap) : null,
       provider: meta['provider'] as String?,
-      isMock: (meta['isMock'] as bool?) ?? false,
       fallbackUsed: (meta['fallbackUsed'] as bool?) ?? false,
     );
 
     return AiTurnResult(message: msg, planningState: updatedState);
   }
-}
 
-/// Offline Demo Mode Ask AI repository implementing the exact same structured
-/// TravelPlanningState collection & validation rules locally for Capstone defense.
-class OfflineDemoAskAiRepository implements AskAiRepository {
-  static const Map<String, ({String city, String country, String code, String currency, String currencyName, double lat, double lng})>
-      _cities = {
-    'tokyo': (city: 'Tokyo', country: 'Japan', code: 'JP', currency: 'JPY', currencyName: 'Japanese Yen', lat: 35.6762, lng: 139.6503),
-    'kyoto': (city: 'Kyoto', country: 'Japan', code: 'JP', currency: 'JPY', currencyName: 'Japanese Yen', lat: 35.0116, lng: 135.7681),
-    'osaka': (city: 'Osaka', country: 'Japan', code: 'JP', currency: 'JPY', currencyName: 'Japanese Yen', lat: 34.6937, lng: 135.5023),
-    'seoul': (city: 'Seoul', country: 'South Korea', code: 'KR', currency: 'KRW', currencyName: 'South Korean Won', lat: 37.5665, lng: 126.9780),
-    'bangkok': (city: 'Bangkok', country: 'Thailand', code: 'TH', currency: 'THB', currencyName: 'Thai Baht', lat: 13.7563, lng: 100.5018),
-    'kuala lumpur': (city: 'Kuala Lumpur', country: 'Malaysia', code: 'MY', currency: 'MYR', currencyName: 'Malaysian Ringgit', lat: 3.1390, lng: 101.6869),
-    'penang': (city: 'George Town, Penang', country: 'Malaysia', code: 'MY', currency: 'MYR', currencyName: 'Malaysian Ringgit', lat: 5.4149, lng: 100.3372),
-    'singapore': (city: 'Singapore', country: 'Singapore', code: 'SG', currency: 'SGD', currencyName: 'Singapore Dollar', lat: 1.3521, lng: 103.8198),
-    'paris': (city: 'Paris', country: 'France', code: 'FR', currency: 'EUR', currencyName: 'Euro', lat: 48.8566, lng: 2.3522),
-    'london': (city: 'London', country: 'United Kingdom', code: 'GB', currency: 'GBP', currencyName: 'British Pound', lat: 51.5072, lng: -0.1276),
-    'new york': (city: 'New York', country: 'United States', code: 'US', currency: 'USD', currencyName: 'US Dollar', lat: 40.7128, lng: -74.0060),
-  };
-
-  static const Map<String, ({String country, String code, String currency})>
-      _countries = {
-    'japan': (country: 'Japan', code: 'JP', currency: 'JPY'),
-    'south korea': (country: 'South Korea', code: 'KR', currency: 'KRW'),
-    'thailand': (country: 'Thailand', code: 'TH', currency: 'THB'),
-    'malaysia': (country: 'Malaysia', code: 'MY', currency: 'MYR'),
-    'france': (country: 'France', code: 'FR', currency: 'EUR'),
-    'united kingdom': (country: 'United Kingdom', code: 'GB', currency: 'GBP'),
-  };
-
-  static const Map<String, double> _demoUsdRates = {
-    'USD': 1.0,
-    'MYR': 4.45,
-    'SGD': 1.34,
-    'JPY': 152.0,
-    'KRW': 1380.0,
-    'THB': 34.5,
-    'EUR': 0.92,
-    'GBP': 0.79,
-    'AUD': 1.53,
-  };
-
+  /// Calls POST /api/v1/pricing/research to refresh verified DeepSeek Search/Fetch
+  /// place pricing when stops are added, renamed, or trip dates change.
   @override
-  Future<AiTurnResult> sendMessage({
-    required String conversationId,
-    required String prompt,
-    required TravelPlanningState planningState,
-    TravelTaste? travelTaste,
-    List<AiChatMessage> history = const [],
-    Map<String, dynamic>? structuredSelection,
-    void Function(AiProgressUpdate update)? onProgress,
+  Future<Map<String, PlacePricing>> researchPlacePricing({
+    required List<Map<String, dynamic>> places,
     CancelToken? cancelToken,
   }) async {
-    onProgress?.call(
-      const AiProgressUpdate(
-        status: 'VALIDATING_INPUT',
-        message: 'Understanding your request...',
-      ),
+    if (places.isEmpty) return const {};
+    final json = await _api.postJson(
+      '/api/v1/pricing/research',
+      body: {'places': places},
+      cancelToken: cancelToken,
     );
-    if (cancelToken?.isCancelled == true) {
-      throw const ApiException(
-        code: 'GENERATION_CANCELLED',
-        message: 'Generation cancelled.',
-        retryable: true,
-      );
-    }
-
-    final map = Map<String, dynamic>.from(planningState.toMap());
-    final text = prompt.trim();
-    final lower = text.toLowerCase();
-    final prevQ = map['currentQuestion'] as String?;
-    String? errorMsg;
-    String? inferredNotice;
-    bool mutated = false;
-
-    // 0. Apply explicit UI selector submissions
-    if (structuredSelection != null) {
-      final mode = structuredSelection['travelDateMode'] as String?;
-      if (mode == 'FLEXIBLE_DURATION') {
-        map['travelDateMode'] = 'FLEXIBLE_DURATION';
-        map['startDate'] = null;
-        map['endDate'] = null;
-        mutated = true;
-      } else if (mode == 'SPECIFIC_DATES') {
-        if (map['travelDateMode'] == 'FLEXIBLE_DURATION') {
-          map['tripDuration'] = null;
-        }
-        map['travelDateMode'] = 'SPECIFIC_DATES';
-        mutated = true;
-      }
-      final sDate = structuredSelection['startDate'] as String?;
-      final eDate = structuredSelection['endDate'] as String?;
-      if (sDate != null && eDate != null) {
-        final sDt = DateTime.tryParse(sDate);
-        final eDt = DateTime.tryParse(eDate);
-        final today = DateTime.now();
-        final todayFloor = DateTime(today.year, today.month, today.day);
-        if (sDt == null || eDt == null || sDt.isBefore(todayFloor)) {
-          errorMsg = 'Start date cannot be in the past. Please pick a valid date range.';
-        } else if (eDt.isBefore(sDt)) {
-          errorMsg = 'End date cannot be earlier than start date.';
-        } else {
-          final days = eDt.difference(sDt).inDays + 1;
-          if (days < 1 || days > 30) {
-            errorMsg = 'Please select a date range between 1 and 30 days.';
-          } else {
-            map['travelDateMode'] = 'SPECIFIC_DATES';
-            map['startDate'] = sDate;
-            map['endDate'] = eDate;
-            map['tripDuration'] = days;
-            mutated = true;
-          }
-        }
-      }
-      final dur = (structuredSelection['tripDuration'] as num?)?.toInt();
-      if (dur != null && map['travelDateMode'] != 'SPECIFIC_DATES') {
-        if (dur < 1 || dur > 30) {
-          errorMsg = 'Please choose a trip duration between 1 and 30 days.';
-        } else {
-          map['travelDateMode'] = 'FLEXIBLE_DURATION';
-          map['startDate'] = null;
-          map['endDate'] = null;
-          map['tripDuration'] = dur;
-          mutated = true;
-        }
-      }
-      final ints = structuredSelection['travelInterests'] as List<dynamic>?;
-      if (ints != null && ints.isNotEmpty) {
-        map['travelInterests'] = ints.cast<String>();
-        mutated = true;
-      }
-      final bt = structuredSelection['budgetType'] as String?;
-      if (bt != null) {
-        map['budgetType'] = bt;
-        mutated = true;
-      }
-      final bc = structuredSelection['budgetCurrency'] as String?;
-      if (bc != null) {
-        map['budgetCurrency'] = bc.toUpperCase();
-        map['budgetCurrencySource'] = 'USER_EXPLICIT';
-        mutated = true;
+    final data = json['data'] as Map<String, dynamic>? ?? const {};
+    final rawResults = data['results'] as List<dynamic>? ?? const [];
+    final out = <String, PlacePricing>{};
+    for (final entry in rawResults.whereType<Map<String, dynamic>>()) {
+      final key = (entry['placeId'] as String?)?.trim().isNotEmpty == true
+          ? (entry['placeId'] as String).trim()
+          : (entry['placeName'] as String?)?.trim().toLowerCase() ?? '';
+      final pMap = entry['pricing'] as Map<String, dynamic>?;
+      if (key.isNotEmpty && pMap != null) {
+        out[key] = PlacePricing.fromMap(pMap);
       }
     }
-
-    // 1. Destination
-    for (final entry in _cities.entries) {
-      if (RegExp('\\b${RegExp.escape(entry.key)}\\b', caseSensitive: false)
-          .hasMatch(lower)) {
-        final info = entry.value;
-        final full = info.city == info.country
-            ? info.city
-            : '${info.city}, ${info.country}';
-        if (map['destination'] != full) mutated = true;
-        map['destination'] = full;
-        map['pendingCountryOnly'] = null;
-        map['countryCode'] = info.code;
-        map['destinationCurrency'] = info.currency;
-        map['destinationLat'] = info.lat;
-        map['destinationLng'] = info.lng;
-        if (map['budgetCurrencySource'] == 'DESTINATION_INFERRED') {
-          map['budgetCurrency'] = info.currency;
-        }
-        break;
-      }
-    }
-    if (map['destination'] == null) {
-      for (final entry in _countries.entries) {
-        if (RegExp('\\b${RegExp.escape(entry.key)}\\b', caseSensitive: false)
-            .hasMatch(lower)) {
-          map['pendingCountryOnly'] = entry.value.country;
-          map['countryCode'] = entry.value.code;
-          map['destinationCurrency'] = entry.value.currency;
-          mutated = true;
-          break;
-        }
-      }
-    }
-
-    // 2. Date Mode & Flexible Duration / Specific Dates
-    if (lower.contains('flexible')) {
-      map['travelDateMode'] = 'FLEXIBLE_DURATION';
-      map['startDate'] = null;
-      map['endDate'] = null;
-      mutated = true;
-    } else if (lower.contains('specific date')) {
-      map['travelDateMode'] = 'SPECIFIC_DATES';
-      mutated = true;
-    }
-
-    final decimalDay = RegExp(r'-?\d+\.\d+\s*days?').firstMatch(lower);
-    final badDay = RegExp(r'(?<!\d)(-\d+|0)\s*days?').firstMatch(lower);
-    final twoWeeks = RegExp(r'\b(two|2)\s+weeks?\b').hasMatch(lower);
-    final oneWeek = RegExp(r'\b(one|a|1)\s+week\b').hasMatch(lower);
-    final dayMatch = RegExp(r'\b(\d+)\s*[-]?\s*days?\b').firstMatch(lower);
-
-    if (errorMsg == null) {
-      if (decimalDay != null) {
-        errorMsg = 'Please enter a whole number of days between 1 and 30.';
-      } else if (badDay != null) {
-        errorMsg = 'Please choose a trip duration between 1 and 30 days.';
-      } else if (twoWeeks) {
-        map['travelDateMode'] = 'FLEXIBLE_DURATION';
-        map['startDate'] = null;
-        map['endDate'] = null;
-        map['tripDuration'] = 14;
-        mutated = true;
-      } else if (oneWeek) {
-        map['travelDateMode'] = 'FLEXIBLE_DURATION';
-        map['startDate'] = null;
-        map['endDate'] = null;
-        map['tripDuration'] = 7;
-        mutated = true;
-      } else if (dayMatch != null) {
-        final d = int.tryParse(dayMatch.group(1)!) ?? 0;
-        if (d < 1 || d > 30) {
-          errorMsg = 'Please choose a trip duration between 1 and 30 days.';
-        } else {
-          map['travelDateMode'] = 'FLEXIBLE_DURATION';
-          map['startDate'] = null;
-          map['endDate'] = null;
-          map['tripDuration'] = d;
-          mutated = true;
-        }
-      }
-    }
-
-    // 3. Group Size
-    if (RegExp(r'\b(solo|just me|alone|by myself)\b').hasMatch(lower)) {
-      map['groupSize'] = 1;
-      mutated = true;
-    } else if (RegExp(r'\b(boyfriend|girlfriend|partner|husband|wife|couple)\b')
-        .hasMatch(lower)) {
-      map['groupSize'] = 2;
-      mutated = true;
-    } else {
-      final wf = RegExp(r'\b(?:me and|with)\s+(\d+|one|two|three|four|five)\s+friends?\b')
-          .firstMatch(lower);
-      final fam = RegExp(r'\b(?:family of|group of)\s+(\d+)\b').firstMatch(lower);
-      final ppl = RegExp(r'\b(\d+)\s*(?:people|travell?ers?|persons?)\b')
-          .firstMatch(lower);
-      if (wf != null) {
-        const wMap = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5};
-        final extra = wMap[wf.group(1)] ?? int.tryParse(wf.group(1)!) ?? 1;
-        map['groupSize'] = extra + 1;
-        mutated = true;
-      } else if (fam != null) {
-        map['groupSize'] = int.tryParse(fam.group(1)!) ?? 2;
-        mutated = true;
-      } else if (ppl != null) {
-        map['groupSize'] = int.tryParse(ppl.group(1)!) ?? 1;
-        mutated = true;
-      } else if (prevQ == 'groupSize' && RegExp(r'^\d+$').hasMatch(text)) {
-        final n = int.parse(text);
-        if (n >= 1) {
-          map['groupSize'] = n;
-          mutated = true;
-        }
-      }
-    }
-
-    // 4. Budget & Smart Currency
-    if (lower.contains('per person') || lower.contains('each')) {
-      map['budgetType'] = 'PER_PERSON';
-      mutated = true;
-    } else if (lower.contains('total') || lower.contains('altogether')) {
-      map['budgetType'] = 'TOTAL_GROUP';
-      mutated = true;
-    }
-
-    final negBudget =
-        RegExp(r'(?:budget\s*(?:is|of)?\s*|rm|usd|sgd|jpy|\$)\s*-\d+')
-            .firstMatch(lower);
-    if (negBudget != null || (prevQ == 'budgetAmount' && text.startsWith('-'))) {
-      errorMsg = 'Your budget must be a positive amount greater than 0.';
-    } else {
-      final prefixed = RegExp(
-        r'\b(rm|myr|sgd|usd|jpy|krw|thb|eur|gbp|aud)\s*([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b',
-        caseSensitive: false,
-      ).firstMatch(text);
-      final contextNum = RegExp(
-        r'\b(?:budget\s*(?:is|of)?|spend)\s*([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b',
-        caseSensitive: false,
-      ).firstMatch(text);
-      final bareNum = prevQ == 'budgetAmount'
-          ? RegExp(r'^([0-9][0-9,]*(?:\.[0-9]+)?)(k)?$', caseSensitive: false)
-              .firstMatch(text)
-          : null;
-
-      if (prefixed != null) {
-        final rawCur = prefixed.group(1)!.toUpperCase();
-        final cur = rawCur == 'RM' ? 'MYR' : rawCur;
-        final val = double.parse(prefixed.group(2)!.replaceAll(',', '')) *
-            (prefixed.group(3) != null ? 1000 : 1);
-        map['budgetAmount'] = val;
-        map['budgetCurrency'] = cur;
-        map['budgetCurrencySource'] = 'USER_EXPLICIT';
-        mutated = true;
-      } else if (contextNum != null || bareNum != null) {
-        final m = contextNum ?? bareNum!;
-        final val = double.parse(m.group(1)!.replaceAll(',', '')) *
-            (m.group(2) != null ? 1000 : 1);
-        if (val <= 0) {
-          errorMsg = 'Your budget must be greater than 0.';
-        } else {
-          map['budgetAmount'] = val;
-          final destCur = map['destinationCurrency'] as String?;
-          if (destCur != null) {
-            map['budgetCurrency'] = destCur;
-            map['budgetCurrencySource'] = 'DESTINATION_INFERRED';
-            inferredNotice =
-                "I'll use $destCur since you're travelling to ${map['destination']}.";
-          }
-          mutated = true;
-        }
-      }
-    }
-    if (map['groupSize'] == 1 && map['budgetAmount'] != null && map['budgetType'] == null) {
-      map['budgetType'] = 'PER_PERSON';
-    }
-
-    // 5. Travel Interests (5 fixed categories)
-    final interests = Set<String>.from((map['travelInterests'] as List?) ?? const []);
-    final beforeInt = interests.length;
-    if (RegExp(r'\b(culture|cultural|museum|temple|heritage|history)\b').hasMatch(lower)) {
-      interests.add('Culture');
-    }
-    if (RegExp(r'\b(food|dining|restaurant|street food|hawker|cafe|coffee|culinary)\b').hasMatch(lower)) {
-      interests.add('Food');
-    }
-    if (RegExp(r'\b(adventure|hiking|outdoor|nature|trek)\b').hasMatch(lower)) {
-      interests.add('Adventure');
-    }
-    if (RegExp(r'\b(nightlife|bar|club|pub|night market)\b').hasMatch(lower)) {
-      interests.add('Nightlife');
-    }
-    if (RegExp(r'\b(relax|relaxation|spa|beach|slow|chill|indoor|rain)\b').hasMatch(lower)) {
-      interests.add('Relaxation');
-    }
-    if (interests.length > beforeInt) {
-      map['travelInterests'] = interests.toList();
-      mutated = true;
-    }
-
-    // Return validation error immediately
-    if (errorMsg != null) {
-      map['validationStatus'] = 'INVALID';
-      map['generationStatus'] = 'INVALID_INPUT';
-      final st = TravelPlanningState.fromMap(map);
-      return AiTurnResult(
-        planningState: st,
-        message: AiChatMessage(
-          id: 'demo-err-${DateTime.now().microsecondsSinceEpoch}',
-          role: 'assistant',
-          text: errorMsg,
-          createdAt: DateTime.now(),
-          uiAction: _uiActionFor(st.currentQuestion),
-          provider: 'offline-demo',
-          isMock: true,
-        ),
-      );
-    }
-
-    // Irrelevant reply check
-    if (prevQ != null && !mutated && structuredSelection == null) {
-      map['validationStatus'] = 'INVALID';
-      map['generationStatus'] = 'INVALID_INPUT';
-      final st = TravelPlanningState.fromMap(map);
-      return AiTurnResult(
-        planningState: st,
-        message: AiChatMessage(
-          id: 'demo-irr-${DateTime.now().microsecondsSinceEpoch}',
-          role: 'assistant',
-          text: _clarificationFor(prevQ, st),
-          createdAt: DateTime.now(),
-          uiAction: _uiActionFor(prevQ),
-          provider: 'offline-demo',
-          isMock: true,
-        ),
-      );
-    }
-
-    // Missing Information Detection
-    final missing = <String>[];
-    if (map['destination'] == null) {
-      missing.add(map['pendingCountryOnly'] != null ? 'destinationCity' : 'destination');
-    }
-    if (map['travelDateMode'] == null) {
-      missing.add('travelDateMode');
-    } else if (map['travelDateMode'] == 'SPECIFIC_DATES' &&
-        (map['startDate'] == null || map['endDate'] == null)) {
-      missing.add('specificDates');
-    } else if (map['travelDateMode'] == 'FLEXIBLE_DURATION' &&
-        map['tripDuration'] == null) {
-      missing.add('tripDuration');
-    }
-    if (map['groupSize'] == null) missing.add('groupSize');
-    if (map['budgetAmount'] == null) {
-      missing.add('budgetAmount');
-    } else if (map['budgetCurrency'] == null) {
-      missing.add('budgetCurrency');
-    } else if (map['budgetType'] == null && ((map['groupSize'] as int?) ?? 1) > 1) {
-      missing.add('budgetType');
-    }
-    if (((map['travelInterests'] as List?) ?? const []).isEmpty) {
-      missing.add('travelInterests');
-    }
-
-    map['missingFields'] = missing;
-
-    if (missing.isNotEmpty) {
-      final nextQ = missing.first;
-      map['currentQuestion'] = nextQ;
-      map['validationStatus'] = 'PENDING';
-      map['generationStatus'] = 'WAITING_FOR_USER';
-      final st = TravelPlanningState.fromMap(map);
-      final qText = _questionFor(nextQ, st);
-      return AiTurnResult(
-        planningState: st,
-        message: AiChatMessage(
-          id: 'demo-q-${DateTime.now().microsecondsSinceEpoch}',
-          role: 'assistant',
-          text: inferredNotice != null ? '$inferredNotice $qText' : qText,
-          createdAt: DateTime.now(),
-          uiAction: _uiActionFor(nextQ),
-          provider: 'offline-demo',
-          isMock: true,
-        ),
-      );
-    }
-
-    // All fields verified -> emit real local progress stages & build itinerary!
-    onProgress?.call(
-      const AiProgressUpdate(
-        status: 'CONVERTING_CURRENCY',
-        message: 'Converting your currency...',
-      ),
-    );
-    onProgress?.call(
-      const AiProgressUpdate(
-        status: 'GENERATING_ITINERARY',
-        message: 'Generating your personalized itinerary...',
-      ),
-    );
-
-    final st = TravelPlanningState.fromMap({
-      ...map,
-      'currentQuestion': null,
-      'validationStatus': 'VALID',
-      'generationStatus': 'COMPLETED',
-    });
-
-    final dest = st.destination!;
-    final city = dest.split(',').first.trim();
-    final country = dest.contains(',') ? dest.split(',').last.trim() : '';
-    final days = st.tripDuration ?? 3;
-    final userCur = st.budgetCurrency ?? st.destinationCurrency ?? 'USD';
-    final destCur = st.destinationCurrency ?? userCur;
-    final usdToBase = _demoUsdRates[userCur] ?? 1.0;
-    final usdToDest = _demoUsdRates[destCur] ?? 1.0;
-    final baseToUsd = 1.0 / usdToBase;
-    final budgetAmount = st.budgetAmount ?? 1000;
-    final groupSize = st.groupSize ?? 1;
-    final budgetType = st.budgetType ?? 'PER_PERSON';
-    final totalBudgetBase =
-        budgetType == 'PER_PERSON' ? budgetAmount * groupSize : budgetAmount;
-    final totalBudgetUsd = totalBudgetBase * baseToUsd;
-
-    final lat = st.destinationLat ?? 35.6762;
-    final lng = st.destinationLng ?? 139.6503;
-
-    final stops = <AiStopDraft>[];
-    for (int d = 1; d <= days; d++) {
-      final interestA = st.travelInterests[(d - 1) % st.travelInterests.length];
-      final interestB = st.travelInterests[d % st.travelInterests.length];
-      stops.add(
-        AiStopDraft(
-          dayIndex: d,
-          title: '$city $interestA Discovery (Day $d)',
-          category: interestA,
-          startTime: '09:30',
-          endTime: '11:30',
-          note: 'Curated $interestA morning stop in $city sized for $groupSize traveller(s).',
-          address: dest,
-          lat: lat + (d * 0.004),
-          lng: lng + (d * 0.003),
-          estimatedCostUsd: 18,
-          estimatedCostMinor: (18 * usdToDest * 100).round(),
-          requiresAdvanceBooking: d == 1,
-          transitToNext: const TransitInfo(mode: 'walk', distanceM: 650, durationMin: 8),
-        ),
-      );
-      stops.add(
-        AiStopDraft(
-          dayIndex: d,
-          title: '$city Local $interestB Experience (Day $d)',
-          category: interestB,
-          startTime: '13:00',
-          endTime: '15:30',
-          note: 'Afternoon $interestB highlight matched to your preferences.',
-          address: dest,
-          lat: lat + (d * 0.006),
-          lng: lng - (d * 0.002),
-          estimatedCostUsd: 24,
-          estimatedCostMinor: (24 * usdToDest * 100).round(),
-        ),
-      );
-    }
-
-    final estUsd = stops.fold<double>(0, (s, x) => s + x.estimatedCostUsd) *
-        (budgetType == 'TOTAL_GROUP' ? groupSize : 1);
-    final estDestMinor = (estUsd * usdToDest * 100).round();
-    final estUserMinor = (estUsd * usdToBase * 100).round();
-    final remainingUserMinor = (budgetAmount * 100).round() - estUserMinor;
-
-    final isFlexible = st.travelDateMode == 'FLEXIBLE_DURATION';
-    final card = AiRouteCard(
-      title: '$city $days-Day Personalized Itinerary',
-      city: city,
-      country: country,
-      countryCode: st.countryCode ?? '',
-      travelDateMode: isFlexible
-          ? TravelDateMode.flexibleDuration
-          : TravelDateMode.specificDates,
-      startDate: isFlexible ? null : st.startDate,
-      endDate: isFlexible ? null : st.endDate,
-      tripDuration: days,
-      preferredTravelPeriod: st.preferredTravelPeriod,
-      days: days,
-      currency: destCur,
-      totalEstimatedBudgetMinor: estDestMinor,
-      budgetSummary: AiBudgetSummary(
-        userBudgetAmount: budgetAmount,
-        userBudgetCurrency: userCur,
-        budgetType: budgetType,
-        groupSize: groupSize,
-        budgetInUSD: double.parse(totalBudgetUsd.toStringAsFixed(2)),
-        destinationCurrency: destCur,
-        estimatedTotalUsd: estUsd,
-        estimatedTotalDestinationMinor: estDestMinor,
-        estimatedTotalUserCurrencyMinor: estUserMinor,
-        remainingUserCurrencyMinor: remainingUserMinor,
-        exchangeRateProvider: 'offline-demo-fx',
-        exchangeRateFetchedAt: DateTime.now().toIso8601String(),
-        usdToDestinationRate: usdToDest,
-        baseToUsdRate: baseToUsd,
-      ),
-      weatherNotice: isFlexible
-          ? null
-          : 'Weather forecast is not yet available for dates outside the 7-day window.',
-      dateFlexibilityNote: isFlexible
-          ? 'Flexible itinerary: actual opening hours and weather depend on your final travel dates.'
-          : null,
-      highlights: [
-        ...st.travelInterests.take(2),
-        isFlexible ? 'Flexible Duration' : '$days Scheduled Days',
-      ],
-      stops: stops,
-    );
-
-    onProgress?.call(
-      const AiProgressUpdate(
-        status: 'COMPLETED',
-        message: 'Your itinerary is ready!',
-      ),
-    );
-
-    return AiTurnResult(
-      planningState: st,
-      message: AiChatMessage(
-        id: 'demo-plan-${DateTime.now().microsecondsSinceEpoch}',
-        role: 'assistant',
-        text:
-            '${inferredNotice != null ? "$inferredNotice " : ""}All your travel preferences are ready. Here is your personalized $days-day itinerary for $dest.',
-        createdAt: DateTime.now(),
-        routeCard: card,
-        provider: 'offline-demo',
-        isMock: true,
-      ),
-    );
+    return out;
   }
-
-  String _uiActionFor(String? q) => switch (q) {
-        'travelDateMode' => 'DATE_MODE_SELECTOR',
-        'specificDates' => 'SPECIFIC_DATE_RANGE_PICKER',
-        'tripDuration' => 'FLEXIBLE_DURATION_SELECTOR',
-        'travelInterests' => 'TRAVEL_INTERESTS_SELECTOR',
-        'budgetType' => 'BUDGET_TYPE_SELECTOR',
-        'budgetCurrency' => 'CURRENCY_CONFIRM_SELECTOR',
-        _ => 'NONE',
-      };
-
-  String _questionFor(String field, TravelPlanningState st) => switch (field) {
-        'destination' =>
-          'Which destination (city and country) would you like to visit?',
-        'destinationCity' =>
-          'Which city in ${st.pendingCountryOnly ?? "that country"} would you like to visit?',
-        'travelDateMode' =>
-          'Do you have specific travel dates, or would you prefer a flexible trip duration?',
-        'specificDates' =>
-          'Please pick your start and end dates (up to 30 days).',
-        'tripDuration' =>
-          'How many days would you like to spend in ${st.destination ?? "your destination"}? (1–30 days)',
-        'groupSize' => 'How many people will be travelling, including yourself?',
-        'budgetAmount' =>
-          'What is your travel budget, and is it per person or a total group budget?',
-        'budgetCurrency' =>
-          'Which currency is your budget in (e.g., MYR, SGD, JPY, or USD)?',
-        'budgetType' =>
-          'Is your budget per person or a total budget for all ${st.groupSize} travellers?',
-        'travelInterests' =>
-          'What are your travel interests? Select one or more categories below.',
-        _ => 'Could you share a bit more about your trip?',
-      };
-
-  String _clarificationFor(String field, TravelPlanningState st) => switch (field) {
-        'groupSize' =>
-          'Sorry, I need to know the number of travellers. Are you travelling solo or with other people?',
-        'budgetAmount' =>
-          'Please enter a positive budget amount (for example, "RM3,000 per person" or "100,000").',
-        _ => _questionFor(field, st),
-      };
 }

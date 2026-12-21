@@ -1,52 +1,52 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'planora_colors.dart';
 
-/// Typography D system:
-/// - Space Grotesk: Display headings, titles, key figures, and button labels
-/// - Inter: Body paragraphs, descriptions, and form inputs
-/// - JetBrains Mono: Uppercase kickers, status tags, timestamps, and tabular data
+/// Typography system aligned with the Planora UI design boards:
+/// - Plus Jakarta Sans: Clean friendly geometric headings, titles, and buttons
+/// - Inter: Legible body copy, metadata, and form inputs
+/// - JetBrains Mono: Compact badges, timestamps, and tabular currency data
 abstract final class PlanoraTypography {
   static const List<FontFeature> _tabular = [FontFeature.tabularFigures()];
 
-  static TextStyle get displayHero => GoogleFonts.spaceGrotesk(
-        fontSize: 36,
-        height: 1.05,
-        fontWeight: FontWeight.w700,
-        letterSpacing: -1.2,
+  static TextStyle get displayHero => GoogleFonts.plusJakartaSans(
+        fontSize: 34,
+        height: 1.08,
+        fontWeight: FontWeight.w800,
+        letterSpacing: -0.9,
         color: PlanoraColors.inkPrimary,
         fontFeatures: _tabular,
       );
 
-  static TextStyle get headlineLarge => GoogleFonts.spaceGrotesk(
-        fontSize: 22,
+  static TextStyle get headlineLarge => GoogleFonts.plusJakartaSans(
+        fontSize: 23,
         height: 1.2,
         fontWeight: FontWeight.w700,
-        letterSpacing: -0.6,
+        letterSpacing: -0.5,
         color: PlanoraColors.inkPrimary,
       );
 
-  static TextStyle get headlineMedium => GoogleFonts.spaceGrotesk(
+  static TextStyle get headlineMedium => GoogleFonts.plusJakartaSans(
         fontSize: 18,
         height: 1.25,
         fontWeight: FontWeight.w700,
-        letterSpacing: -0.4,
+        letterSpacing: -0.35,
         color: PlanoraColors.inkPrimary,
       );
 
-  static TextStyle get titleMedium => GoogleFonts.spaceGrotesk(
+  static TextStyle get titleMedium => GoogleFonts.plusJakartaSans(
         fontSize: 16,
         height: 1.3,
         fontWeight: FontWeight.w700,
-        letterSpacing: -0.3,
+        letterSpacing: -0.2,
         color: PlanoraColors.inkPrimary,
       );
 
-  static TextStyle get titleSmall => GoogleFonts.spaceGrotesk(
+  static TextStyle get titleSmall => GoogleFonts.plusJakartaSans(
         fontSize: 14,
-        height: 1.3,
+        height: 1.32,
         fontWeight: FontWeight.w700,
-        letterSpacing: -0.2,
+        letterSpacing: -0.1,
         color: PlanoraColors.inkPrimary,
       );
 
@@ -64,28 +64,28 @@ abstract final class PlanoraTypography {
         color: PlanoraColors.inkSecondary,
       );
 
-  static TextStyle get labelLarge => GoogleFonts.spaceGrotesk(
+  static TextStyle get labelLarge => GoogleFonts.plusJakartaSans(
         fontSize: 13.5,
         height: 1.2,
         fontWeight: FontWeight.w700,
-        letterSpacing: -0.1,
+        letterSpacing: -0.05,
         color: PlanoraColors.inkPrimary,
       );
 
-  static TextStyle get monoKicker => GoogleFonts.jetBrainsMono(
-        fontSize: 10.5,
+  static TextStyle get monoKicker => GoogleFonts.plusJakartaSans(
+        fontSize: 11,
         height: 1.2,
         fontWeight: FontWeight.w700,
-        letterSpacing: 0.9,
+        letterSpacing: 0.7,
         color: PlanoraColors.inkSecondary,
         fontFeatures: _tabular,
       );
 
-  static TextStyle get monoTag => GoogleFonts.jetBrainsMono(
-        fontSize: 10,
-        height: 1.1,
+  static TextStyle get monoTag => GoogleFonts.plusJakartaSans(
+        fontSize: 10.5,
+        height: 1.15,
         fontWeight: FontWeight.w700,
-        letterSpacing: 0.6,
+        letterSpacing: 0.4,
         color: PlanoraColors.accentInk,
         fontFeatures: _tabular,
       );

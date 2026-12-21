@@ -49,6 +49,10 @@
 	</array>
 	<key>FlutterDeepLinkingEnabled</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Planora uses your camera to translate and signs and scan travel receipts.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Planora uses your photo library to upload trip covers, profile photos, receipts, and images for AI assistance.</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>comgooglemaps</string>

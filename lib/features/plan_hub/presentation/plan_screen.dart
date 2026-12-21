@@ -1,23 +1,28 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
+import '../../../core/widgets/animated_avatar_group.dart';
+import '../../../core/widgets/animated_navigation_arrow.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
 import '../../../core/widgets/planora_section_header.dart';
+import '../../../core/widgets/planora_sliding_tabs.dart';
 import '../../../core/widgets/planora_status_tag.dart';
 import '../domain/trip_models.dart';
 
-/// Phase 1 Plan Hub Screen (`/plan`) implementing Unified A+B+D layout:
-/// - Active Trip Telemetry Hero (warm espresso surface)
-/// - Saved Folder spotlight card
-/// - Filterable My Trips list + interactive Create Trip modal/dialog
-/// - Responsive 2-column desktop bento layout on Flutter Web (>= 1024dp)
+/// Plan Hub Screen (`/plan`) aligned with Planora's Design System:
+/// - Sticky Plan header + New Trip pill CTA
+/// - Smart Top Trip Hero card (In Progress -> earliest Upcoming -> friendly empty state)
+/// - Date-accurate status filters + My Trips cards with custom cover photo thumbnails
+/// - Owner-only swipe-left Delete revealing a single red Trash/Delete action
 class PlanScreen extends ConsumerStatefulWidget {
   const PlanScreen({super.key});
 
@@ -27,317 +32,583 @@ class PlanScreen extends ConsumerStatefulWidget {
 
 class _PlanScreenState extends ConsumerState<PlanScreen> {
   TripStatus? _statusFilter;
+  String? _openSwipeTripId;
 
   void _openCreateTripDialog() {
+    _closeOpenSwipe();
     context.push('/plan/new');
+  }
+
+  void _closeOpenSwipe() {
+    if (_openSwipeTripId != null) {
+      setState(() => _openSwipeTripId = null);
+    }
+  }
+
+  Future<void> _confirmMoveTripToTrash(Trip trip, String currentUid) async {
+    // Enforce Owner permission on frontend (also enforced in repository, backend, and Firestore Rules)
+    if (trip.createdBy != currentUid) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: PlanoraColors.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.cardBorder,
+        ),
+        title: Text(
+          'Move this trip to trash?',
+          style: PlanoraTypography.headlineMedium,
+        ),
+        content: Text(
+          'All invited members will be removed from this trip. You can restore the trip from Plan Trash.',
+          style: PlanoraTypography.bodySmall,
+        ),
+        actions: [
+          PlanoraButton(
+            key: const ValueKey('trash-trip-cancel-btn'),
+            label: 'Cancel',
+            variant: PlanoraButtonVariant.ghost,
+            compact: true,
+            onPressed: () => Navigator.of(ctx).pop(false),
+          ),
+          PlanoraButton(
+            key: const ValueKey('trash-trip-confirm-btn'),
+            label: 'Confirm',
+            hasError: true,
+            compact: true,
+            onPressed: () => Navigator.of(ctx).pop(true),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) {
+      _closeOpenSwipe();
+      return;
+    }
+
+    _closeOpenSwipe();
+
+    // 1. Revoke existing invite links (backend verifies Owner permission)
+    try {
+      await ref.read(inviteRepositoryProvider).revokeTripInvites(trip.id);
+    } catch (_) {
+      // Backend also rejects invites for trashed trips as defense-in-depth.
+    }
+
+    // 2. Remove invited members & soft-delete to Owner's Plan Trash (preserving stops, budget & expenses)
+    await ref.read(tripRepositoryProvider).moveTripToTrash(
+          trip.id,
+          ownerUid: currentUid,
+        );
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Moved "${trip.title}" to Plan Trash')),
+    );
+  }
+
+  Widget _buildTripCard({
+    required Trip trip,
+    required String? currentUid,
+  }) {
+    final isOwner = currentUid != null && trip.createdBy == currentUid;
+    return _SwipeableTripCard(
+      key: ValueKey('swipeable-trip-${trip.id}'),
+      tripId: trip.id,
+      enabled: isOwner,
+      isOpen: isOwner && _openSwipeTripId == trip.id,
+      onOpenChanged: (open) {
+        if (!isOwner) return;
+        setState(() {
+          _openSwipeTripId = open ? trip.id : (_openSwipeTripId == trip.id ? null : _openSwipeTripId);
+        });
+      },
+      onDeleteTap: isOwner
+          ? () => _confirmMoveTripToTrash(trip, currentUid)
+          : null,
+      child: _TripListCard(
+        trip: trip,
+        onTap: () {
+          if (_openSwipeTripId != null) {
+            _closeOpenSwipe();
+            return;
+          }
+          context.push('/plan/${trip.id}');
+        },
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final tripsAsync = ref.watch(tripsStreamProvider);
-    final foldersAsync = ref.watch(savedFoldersStreamProvider);
+    final currentUid = ref.watch(authStateProvider).value?.uid;
     final pad = context.horizontalPadding;
 
-    return Column(
-      children: [
-        // Sticky Top Header Bar
-        Container(
-          width: double.infinity,
-          padding: EdgeInsets.fromLTRB(pad, PlanoraSpacing.md, pad, 12),
-          decoration: const BoxDecoration(
-            color: PlanoraColors.canvas,
-            border: Border(
-              bottom: BorderSide(color: PlanoraColors.border, width: 1),
-            ),
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1120),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Row(
-                      children: [
-                        if (!context.isExpanded) ...[
-                          Container(
-                            width: 30,
-                            height: 30,
-                            decoration: const BoxDecoration(
-                              color: PlanoraColors.accent,
-                              borderRadius: PlanoraRadii.smBorder,
-                            ),
-                            child: const Icon(
-                              LucideIcons.compass,
-                              size: 16,
-                              color: Colors.white,
-                            ),
-                          ),
-                          const SizedBox(width: 9),
-                        ],
-                        Expanded(
-                          child: Text(
-                            context.isExpanded ? 'Plan' : 'Planora',
-                            overflow: TextOverflow.ellipsis,
-                            style: PlanoraTypography.headlineLarge,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  PlanoraButton(
-                    label: 'New Trip',
-                    icon: LucideIcons.plus,
-                    variant: PlanoraButtonVariant.primary,
-                    compact: true,
-                    onPressed: _openCreateTripDialog,
-                  ),
-                ],
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: _openSwipeTripId != null ? _closeOpenSwipe : null,
+      child: Column(
+        children: [
+          // Sticky Top Header Bar
+          Container(
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(pad, PlanoraSpacing.md, pad, 12),
+            decoration: const BoxDecoration(
+              color: PlanoraColors.canvas,
+              border: Border(
+                bottom: BorderSide(color: PlanoraColors.border, width: 1),
               ),
             ),
-          ),
-        ),
-
-        // Scrollable Plan Content
-        Expanded(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(pad, PlanoraSpacing.md, pad, 36),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 1120),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    tripsAsync.when(
-                loading: () => Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 64),
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const CircularProgressIndicator(),
-                        const SizedBox(height: 14),
-                        Text(
-                          'Loading your travel plans...',
-                          style: PlanoraTypography.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                error: (err, _) => PlanoraCard(
-                  backgroundColor: PlanoraColors.dangerSoft,
-                  borderColor: PlanoraColors.danger,
-                  padding: const EdgeInsets.all(PlanoraSpacing.lg),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+                    Expanded(
+                      child: Row(
                         children: [
-                          const Icon(
-                            LucideIcons.circleAlert,
-                            size: 20,
-                            color: PlanoraColors.danger,
-                          ),
-                          const SizedBox(width: 8),
+                          if (!context.isExpanded) ...[
+                            Image.asset(
+                              PlanoraAssets.brandSymbol,
+                              width: 30,
+                              height: 30,
+                              fit: BoxFit.contain,
+                            ),
+                            const SizedBox(width: 9),
+                          ],
                           Expanded(
                             child: Text(
-                              'Unable to load your trips',
-                              style: PlanoraTypography.titleMedium.copyWith(
-                                color: PlanoraColors.danger,
-                              ),
+                              'Plan',
+                              overflow: TextOverflow.ellipsis,
+                              style: PlanoraTypography.headlineLarge,
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '$err',
-                        style: PlanoraTypography.bodySmall.copyWith(
-                          color: PlanoraColors.inkPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      PlanoraButton(
-                        label: 'Retry',
-                        icon: LucideIcons.refreshCw,
-                        variant: PlanoraButtonVariant.secondary,
-                        compact: true,
-                        onPressed: () => ref.invalidate(tripsStreamProvider),
-                      ),
-                    ],
-                  ),
-                ),
-                data: (trips) {
-                  if (trips.isEmpty) {
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 28),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 560),
-                          child: _EmptyTripsHero(
-                            onCreate: _openCreateTripDialog,
-                          ),
-                        ),
-                      ),
-                    );
-                  }
-
-                  final activeTrip = trips.firstWhere(
-                    (t) => t.status == TripStatus.active,
-                    orElse: () => trips.first,
-                  );
-                  final filteredTrips = _statusFilter == null
-                      ? trips
-                      : trips.where((t) => t.status == _statusFilter).toList();
-                  final topFolder = foldersAsync.value?.isNotEmpty == true
-                      ? foldersAsync.value!.first
-                      : null;
-
-                  final heroWidget = _ActiveTripHeroCard(
-                    trip: activeTrip,
-                    onTap: () => context.push('/plan/${activeTrip.id}'),
-                  );
-
-                  final sideSummary = _SavedFolderSpotlight(
-                    folder: topFolder,
-                    onTap: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            topFolder != null
-                                ? 'Saved Folder: ${topFolder.title} (${topFolder.spotCount} spots)'
-                                : 'Save places to collections as you plan trips.',
-                          ),
-                        ),
-                      );
-                    },
-                  );
-
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (context.isExpanded)
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(flex: 6, child: heroWidget),
-                            const SizedBox(width: PlanoraSpacing.md),
-                            Expanded(flex: 5, child: sideSummary),
-                          ],
-                        )
-                      else ...[
-                        heroWidget,
-                        const SizedBox(height: PlanoraSpacing.sm),
-                        sideSummary,
-                      ],
-
-                      PlanoraSectionHeader(
-                        title: 'My Trips (${filteredTrips.length})',
-                      ),
-
-                      // Filter Chips
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _FilterChip(
-                              label: 'All',
-                              selected: _statusFilter == null,
-                              onTap: () => setState(() => _statusFilter = null),
-                            ),
-                            const SizedBox(width: 6),
-                            _FilterChip(
-                              label: 'In Progress',
-                              selected: _statusFilter == TripStatus.active,
-                              onTap: () => setState(
-                                () => _statusFilter = TripStatus.active,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            _FilterChip(
-                              label: 'Upcoming',
-                              selected: _statusFilter == TripStatus.upcoming,
-                              onTap: () => setState(
-                                () => _statusFilter = TripStatus.upcoming,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            _FilterChip(
-                              label: 'Completed',
-                              selected: _statusFilter == TripStatus.completed,
-                              onTap: () => setState(
-                                () => _statusFilter = TripStatus.completed,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: PlanoraSpacing.sm),
-
-                      if (filteredTrips.isEmpty)
-                        PlanoraCard(
-                          padding: const EdgeInsets.all(PlanoraSpacing.lg),
-                          child: Column(
-                            children: [
-                              const Icon(
-                                LucideIcons.map,
-                                size: 28,
-                                color: PlanoraColors.inkMuted,
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                'No trips in this view yet',
-                                style: PlanoraTypography.titleMedium,
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Tap "New Trip" to create your next itinerary.',
-                                style: PlanoraTypography.bodySmall,
-                              ),
-                            ],
-                          ),
-                        )
-                      else if (context.isCompact)
-                        Column(
-                          children: filteredTrips
-                              .map(
-                                (trip) => Padding(
-                                  padding: const EdgeInsets.only(bottom: 10),
-                                  child: _TripListCard(
-                                    trip: trip,
-                                    onTap: () => context.push('/plan/${trip.id}'),
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                        )
-                      else
-                        Wrap(
-                          spacing: PlanoraSpacing.md,
-                          runSpacing: PlanoraSpacing.md,
-                          children: filteredTrips.map((trip) {
-                            return SizedBox(
-                              width: 530,
-                              child: _TripListCard(
-                                trip: trip,
-                                onTap: () => context.push('/plan/${trip.id}'),
-                              ),
-                            );
-                          }).toList(),
-                        ),
-                    ],
-                  );
-                },
-              ),
+                    ),
+                    const SizedBox(width: 8),
+                    PlanoraButton(
+                      label: 'New Trip',
+                      icon: LucideIcons.plus,
+                      variant: PlanoraButtonVariant.primary,
+                      compact: true,
+                      onPressed: _openCreateTripDialog,
+                    ),
                   ],
                 ),
               ),
             ),
           ),
-        ),
-      ],
+
+          // Scrollable Plan Content
+          Expanded(
+            child: NotificationListener<ScrollStartNotification>(
+              onNotification: (_) {
+                if (_openSwipeTripId != null) _closeOpenSwipe();
+                return false;
+              },
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(pad, PlanoraSpacing.md, pad, 36),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1120),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        tripsAsync.when(
+                          loading: () => Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 64),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const CircularProgressIndicator(),
+                                  const SizedBox(height: 14),
+                                  Text(
+                                    'Loading your travel plans...',
+                                    style: PlanoraTypography.bodySmall,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          error: (err, _) => PlanoraCard(
+                            backgroundColor: PlanoraColors.dangerSoft,
+                            borderColor:
+                                PlanoraColors.danger.withValues(alpha: 0.4),
+                            padding: const EdgeInsets.all(PlanoraSpacing.lg),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Image.asset(
+                                  PlanoraAssets.stateError,
+                                  width: 58,
+                                  height: 58,
+                                  fit: BoxFit.contain,
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Unable to load your trips',
+                                        style: PlanoraTypography.titleMedium
+                                            .copyWith(
+                                          color: PlanoraColors.danger,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        '$err',
+                                        style: PlanoraTypography.bodySmall
+                                            .copyWith(
+                                          color: PlanoraColors.inkPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      PlanoraButton(
+                                        label: 'Retry',
+                                        icon: LucideIcons.refreshCw,
+                                        variant: PlanoraButtonVariant.secondary,
+                                        compact: true,
+                                        onPressed: () =>
+                                            ref.invalidate(tripsStreamProvider),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          data: (trips) {
+                            if (trips.isEmpty) {
+                              return Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 20),
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints:
+                                        const BoxConstraints(maxWidth: 520),
+                                    child: _EmptyTripsHero(
+                                      onCreate: _openCreateTripDialog,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }
+
+                            final featuredTrip =
+                                Trip.selectFeaturedHeroTrip(trips);
+                            final filteredTrips = _statusFilter == null
+                                ? trips
+                                : trips
+                                    .where(
+                                      (t) =>
+                                          t.effectiveStatus() == _statusFilter,
+                                    )
+                                    .toList();
+
+                            final heroWidget = featuredTrip != null
+                                ? _ActiveTripHeroCard(
+                                    trip: featuredTrip,
+                                    onTap: () {
+                                      _closeOpenSwipe();
+                                      context.push('/plan/${featuredTrip.id}');
+                                    },
+                                  )
+                                : _NoUpcomingHeroCard(
+                                    onCreate: _openCreateTripDialog,
+                                  );
+
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                heroWidget,
+
+                                PlanoraSectionHeader(
+                                  title: 'My Trips (${filteredTrips.length})',
+                                ),
+
+                                // Filter Tabs (All / In Progress / Upcoming / Completed)
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: PlanoraSlidingTabs(
+                                    key: const ValueKey(
+                                      'plan-status-sliding-tabs',
+                                    ),
+                                    indicatorKey: const ValueKey(
+                                      'plan-status-sliding-indicator',
+                                    ),
+                                    expand: false,
+                                    scrollable: true,
+                                    trackColor: PlanoraColors.surface,
+                                    trackBorderColor: PlanoraColors.border,
+                                    trackPadding: const EdgeInsets.all(3),
+                                    indicatorColor: PlanoraColors.accent,
+                                    activeTextColor: Colors.white,
+                                    inactiveTextColor:
+                                        PlanoraColors.inkSecondary,
+                                    tabPadding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 8,
+                                    ),
+                                    tabSpacing: 4,
+                                    textStyle: PlanoraTypography.labelLarge
+                                        .copyWith(fontSize: 12.5),
+                                    items: const [
+                                      PlanoraSlidingTabItem(label: 'All'),
+                                      PlanoraSlidingTabItem(
+                                        label: 'In Progress',
+                                      ),
+                                      PlanoraSlidingTabItem(label: 'Upcoming'),
+                                      PlanoraSlidingTabItem(label: 'Completed'),
+                                    ],
+                                    selectedIndex: switch (_statusFilter) {
+                                      null => 0,
+                                      TripStatus.active => 1,
+                                      TripStatus.upcoming => 2,
+                                      TripStatus.completed => 3,
+                                      TripStatus.trashed => 0,
+                                    },
+                                    onSelected: (index) => setState(() {
+                                      _openSwipeTripId = null;
+                                      _statusFilter = switch (index) {
+                                        1 => TripStatus.active,
+                                        2 => TripStatus.upcoming,
+                                        3 => TripStatus.completed,
+                                        _ => null,
+                                      };
+                                    }),
+                                  ),
+                                ),
+                                const SizedBox(height: PlanoraSpacing.sm),
+
+                                if (filteredTrips.isEmpty)
+                                  PlanoraCard(
+                                    padding:
+                                        const EdgeInsets.all(PlanoraSpacing.lg),
+                                    child: Center(
+                                      child: Column(
+                                        children: [
+                                          Image.asset(
+                                            PlanoraAssets.emptyTrips,
+                                            width: 88,
+                                            height: 88,
+                                            fit: BoxFit.contain,
+                                          ),
+                                          const SizedBox(height: 10),
+                                          Text(
+                                            'No trips in this view yet',
+                                            style:
+                                                PlanoraTypography.titleMedium,
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            'Tap "New Trip" to create your next itinerary.',
+                                            style: PlanoraTypography.bodySmall,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  )
+                                else if (context.isCompact)
+                                  Column(
+                                    children: filteredTrips
+                                        .map(
+                                          (trip) => Padding(
+                                            padding: const EdgeInsets.only(
+                                              bottom: 12,
+                                            ),
+                                            child: _buildTripCard(
+                                              trip: trip,
+                                              currentUid: currentUid,
+                                            ),
+                                          ),
+                                        )
+                                        .toList(),
+                                  )
+                                else
+                                  LayoutBuilder(
+                                    builder: (context, constraints) {
+                                      final maxW = constraints.maxWidth;
+                                      final cardWidth = maxW >= 760
+                                          ? ((maxW - PlanoraSpacing.md) / 2)
+                                              .clamp(320.0, 552.0)
+                                          : maxW;
+                                      return Wrap(
+                                        spacing: PlanoraSpacing.md,
+                                        runSpacing: PlanoraSpacing.md,
+                                        children: filteredTrips.map((trip) {
+                                          return SizedBox(
+                                            width: cardWidth,
+                                            child: _buildTripCard(
+                                              trip: trip,
+                                              currentUid: currentUid,
+                                            ),
+                                          );
+                                        }).toList(),
+                                      );
+                                    },
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Owner-only swipe-left wrapper for My Trips cards.
+/// Reveals ONLY a red circular trash icon + "Delete" label on the right.
+/// Swiping never deletes directly; tapping Delete triggers confirmation.
+class _SwipeableTripCard extends StatefulWidget {
+  const _SwipeableTripCard({
+    super.key,
+    required this.tripId,
+    required this.enabled,
+    required this.isOpen,
+    required this.onOpenChanged,
+    required this.child,
+    this.onDeleteTap,
+  });
+
+  final String tripId;
+  final bool enabled;
+  final bool isOpen;
+  final ValueChanged<bool> onOpenChanged;
+  final VoidCallback? onDeleteTap;
+  final Widget child;
+
+  @override
+  State<_SwipeableTripCard> createState() => _SwipeableTripCardState();
+}
+
+class _SwipeableTripCardState extends State<_SwipeableTripCard> {
+  static const double _actionWidth = 88.0;
+  double _dragOffset = 0.0;
+  bool _dragging = false;
+
+  double get _effectiveOffset {
+    if (!widget.enabled) return 0.0;
+    if (_dragging) return _dragOffset;
+    return widget.isOpen ? -_actionWidth : 0.0;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) {
+      return widget.child;
+    }
+
+    final offset = _effectiveOffset;
+    final revealOpacity = (-offset / _actionWidth).clamp(0.0, 1.0);
+
+    return ClipRRect(
+      borderRadius: PlanoraRadii.cardBorder,
+      child: Stack(
+        alignment: Alignment.centerRight,
+        children: [
+          // Revealed Delete Action behind the card on the right
+          Positioned.fill(
+            child: Container(
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 12),
+              color: PlanoraColors.canvas,
+              child: IgnorePointer(
+                ignoring: !widget.isOpen && revealOpacity < 0.4,
+                child: Opacity(
+                  opacity: revealOpacity,
+                  child: InkWell(
+                    key: ValueKey('trip-swipe-delete-${widget.tripId}'),
+                    borderRadius: PlanoraRadii.mdBorder,
+                    onTap: widget.onDeleteTap,
+                    child: SizedBox(
+                      width: 68,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            width: 44,
+                            height: 44,
+                            decoration: const BoxDecoration(
+                              color: PlanoraColors.dangerSoft,
+                              shape: BoxShape.circle,
+                            ),
+                            alignment: Alignment.center,
+                            child: const Icon(
+                              LucideIcons.trash2,
+                              size: 20,
+                              color: PlanoraColors.danger,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            'Delete',
+                            style: PlanoraTypography.labelLarge.copyWith(
+                              fontSize: 12,
+                              color: PlanoraColors.danger,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // Foreground draggable Trip card
+          GestureDetector(
+            onHorizontalDragStart: (_) {
+              setState(() {
+                _dragging = true;
+                _dragOffset = widget.isOpen ? -_actionWidth : 0.0;
+              });
+            },
+            onHorizontalDragUpdate: (details) {
+              setState(() {
+                _dragOffset =
+                    (_dragOffset + details.delta.dx).clamp(-_actionWidth, 0.0);
+              });
+            },
+            onHorizontalDragEnd: (details) {
+              final velocity = details.primaryVelocity ?? 0;
+              final shouldOpen =
+                  velocity < -250 || _dragOffset < -(_actionWidth * 0.42);
+              setState(() {
+                _dragging = false;
+                _dragOffset = shouldOpen ? -_actionWidth : 0.0;
+              });
+              widget.onOpenChanged(shouldOpen);
+            },
+            child: AnimatedContainer(
+              duration:
+                  _dragging ? Duration.zero : const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              transform: Matrix4.translationValues(offset, 0, 0),
+              child: widget.child,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -353,121 +624,170 @@ class _ActiveTripHeroCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: PlanoraColors.ctaDark,
-      borderRadius: PlanoraRadii.cardBorder,
-      child: InkWell(
-        onTap: onTap,
+    final effStatus = trip.effectiveStatus();
+    final safeDays = trip.totalDays < 1 ? 1 : trip.totalDays;
+    final currentDay = trip.currentDayNumber();
+    final daysUntil = trip.daysUntilStart();
+    final progress = trip.progressFraction();
+
+    final String pillText;
+    final String headlineText;
+
+    if (effStatus == TripStatus.active && currentDay != null) {
+      final paddedDay = currentDay.toString().padLeft(2, '0');
+      pillText = 'DAY $paddedDay · IN PROGRESS';
+      headlineText = 'Day $currentDay of $safeDays';
+    } else if (daysUntil != null) {
+      pillText = 'UPCOMING';
+      headlineText = daysUntil == 0
+          ? 'Starts today'
+          : daysUntil == 1
+              ? 'Starts in 1 day'
+              : 'Starts in $daysUntil days';
+    } else {
+      pillText = 'UPCOMING · FLEXIBLE';
+      headlineText = '$safeDays ${safeDays == 1 ? 'Day' : 'Days'} Trip';
+    }
+
+    return NavigationArrowInteraction(
+      child: Material(
+        key: const ValueKey('plan-hero-trip-card'),
+        color: PlanoraColors.accentSoft,
         borderRadius: PlanoraRadii.cardBorder,
-        child: Container(
-          padding: const EdgeInsets.all(PlanoraSpacing.lg),
-          decoration: BoxDecoration(
-            borderRadius: PlanoraRadii.cardBorder,
-            border: Border.all(color: const Color(0xFF352B25)),
-            boxShadow: PlanoraShadows.floating,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: PlanoraRadii.cardBorder,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(20, 18, 16, 18),
+            decoration: BoxDecoration(
+              borderRadius: PlanoraRadii.cardBorder,
+              border: Border.all(color: PlanoraColors.accentBorder),
+              boxShadow: PlanoraShadows.card,
+            ),
+            child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'DAY 01 · ${trip.status.label.toUpperCase()}',
-                          overflow: TextOverflow.ellipsis,
-                          style: PlanoraTypography.monoTag.copyWith(
-                            color: PlanoraColors.ctaDarkInk
-                                .withValues(alpha: 0.72),
-                          ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: const BoxDecoration(
+                        color: PlanoraColors.surface,
+                        borderRadius: PlanoraRadii.pillBorder,
+                      ),
+                      child: Text(
+                        pillText,
+                        overflow: TextOverflow.ellipsis,
+                        style: PlanoraTypography.monoTag.copyWith(
+                          color: PlanoraColors.accentInk,
+                          fontSize: 10,
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '01',
-                          style: PlanoraTypography.displayHero.copyWith(
-                            color: PlanoraColors.ctaDarkInk,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.08),
-                      borderRadius: PlanoraRadii.smBorder,
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.14),
                       ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          'PROGRESS  1 / ${trip.totalDays}',
-                          style: PlanoraTypography.monoTag.copyWith(
-                            color: PlanoraColors.ctaDarkInk,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        SizedBox(
-                          width: 96,
-                          child: ClipRRect(
-                            borderRadius: PlanoraRadii.pillBorder,
-                            child: LinearProgressIndicator(
-                              value: 1 / trip.totalDays,
-                              minHeight: 4,
-                              backgroundColor:
-                                  Colors.white.withValues(alpha: 0.18),
-                              valueColor: const AlwaysStoppedAnimation<Color>(
-                                PlanoraColors.accent,
-                              ),
+                    const SizedBox(height: 10),
+                    Text(
+                      headlineText,
+                      style: PlanoraTypography.headlineLarge.copyWith(
+                        fontSize: 25,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 140),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: ClipRRect(
+                          borderRadius: PlanoraRadii.pillBorder,
+                          child: LinearProgressIndicator(
+                            key: const ValueKey('plan-hero-progress-bar'),
+                            value: progress,
+                            minHeight: 6,
+                            backgroundColor: const Color(0xFFC6DEF2),
+                            valueColor: const AlwaysStoppedAnimation<Color>(
+                              PlanoraColors.accent,
                             ),
                           ),
                         ),
-                      ],
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 14),
+                    Text(
+                      trip.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: PlanoraTypography.headlineMedium,
+                    ),
+                    const SizedBox(height: 4),
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final isWide = constraints.maxWidth >= 360;
+                        final placesText =
+                            '${trip.stopCount} ${trip.stopCount == 1 ? 'place' : 'places'}';
+                        final dateOnly = trip.isFlexible
+                            ? (trip.preferredTravelPeriod?.trim().isNotEmpty ==
+                                    true
+                                ? 'Flexible · ${trip.preferredTravelPeriod!.trim()}'
+                                : 'Flexible dates')
+                            : (trip.totalDays == 1
+                                ? DateFormat('MMM dd, yyyy')
+                                    .format(trip.startDate!)
+                                : '${DateFormat('MMM dd').format(trip.startDate!)} - ${DateFormat('MMM dd, yyyy').format(trip.endDate!)}');
+                        final durationOnly = trip.totalDays == 1
+                            ? '1 Day'
+                            : '${trip.totalDays} Days, ${trip.totalNights} Nights';
+                        final metaStyle = PlanoraTypography.bodySmall.copyWith(
+                          color: PlanoraColors.inkSecondary,
+                        );
+
+                        if (isWide) {
+                          return Text(
+                            '$placesText · $dateOnly · $durationOnly',
+                            key: const ValueKey('hero-trip-meta-wide'),
+                            style: metaStyle,
+                          );
+                        }
+
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '$placesText · $dateOnly',
+                              key: const ValueKey('hero-trip-meta-line-1'),
+                              style: metaStyle,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              durationOnly,
+                              key: const ValueKey('hero-trip-meta-line-2'),
+                              style: metaStyle,
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(height: 16),
-              Row(
+              const SizedBox(width: 10),
+              Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          trip.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: PlanoraTypography.headlineMedium.copyWith(
-                            color: PlanoraColors.ctaDarkInk,
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '${trip.stopCount} places · ${trip.formattedDateRange}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: PlanoraTypography.monoData.copyWith(
-                            fontSize: 11,
-                            color: PlanoraColors.ctaDarkInk
-                                .withValues(alpha: 0.72),
-                          ),
-                        ),
-                      ],
-                    ),
+                  Image.asset(
+                    PlanoraAssets.mascotExplorer,
+                    width: 96,
+                    height: 96,
+                    fit: BoxFit.contain,
                   ),
-                  const Icon(
-                    LucideIcons.chevronRight,
-                    color: PlanoraColors.ctaDarkInk,
+                  const SizedBox(height: 8),
+                  const AnimatedNavigationArrow(
+                    icon: LucideIcons.chevronRight,
+                    color: PlanoraColors.accent,
                     size: 20,
                   ),
                 ],
@@ -475,6 +795,84 @@ class _ActiveTripHeroCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+      ),
+    );
+  }
+}
+
+class _NoUpcomingHeroCard extends StatelessWidget {
+  const _NoUpcomingHeroCard({required this.onCreate});
+
+  final VoidCallback onCreate;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const ValueKey('plan-hero-empty-card'),
+      padding: const EdgeInsets.fromLTRB(20, 18, 16, 18),
+      decoration: BoxDecoration(
+        color: PlanoraColors.accentSoft,
+        borderRadius: PlanoraRadii.cardBorder,
+        border: Border.all(color: PlanoraColors.accentBorder),
+        boxShadow: PlanoraShadows.card,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: const BoxDecoration(
+                    color: PlanoraColors.surface,
+                    borderRadius: PlanoraRadii.pillBorder,
+                  ),
+                  child: Text(
+                    'NEXT ADVENTURE',
+                    style: PlanoraTypography.monoTag.copyWith(
+                      color: PlanoraColors.accentInk,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'No upcoming trips yet',
+                  style: PlanoraTypography.headlineMedium,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Ready for your next journey? Start planning a new trip anytime.',
+                  style: PlanoraTypography.bodySmall.copyWith(
+                    color: PlanoraColors.inkSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                PlanoraButton(
+                  key: const ValueKey('plan-hero-new-trip-btn'),
+                  label: 'New Trip',
+                  icon: LucideIcons.plus,
+                  variant: PlanoraButtonVariant.primary,
+                  compact: true,
+                  onPressed: onCreate,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Image.asset(
+            PlanoraAssets.mascotExplorer,
+            width: 92,
+            height: 92,
+            fit: BoxFit.contain,
+          ),
+        ],
       ),
     );
   }
@@ -491,7 +889,7 @@ class _EmptyTripsHero extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.symmetric(
         horizontal: PlanoraSpacing.xl,
-        vertical: 36,
+        vertical: 34,
       ),
       decoration: BoxDecoration(
         color: PlanoraColors.surface,
@@ -502,26 +900,18 @@ class _EmptyTripsHero extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 60,
-            height: 60,
-            decoration: BoxDecoration(
-              color: PlanoraColors.accentSoft,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: PlanoraColors.accentBorder),
-            ),
-            child: const Icon(
-              LucideIcons.compass,
-              size: 28,
-              color: PlanoraColors.accentInk,
-            ),
+          Image.asset(
+            PlanoraAssets.emptyTrips,
+            width: 164,
+            height: 164,
+            fit: BoxFit.contain,
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
           Text(
             'No plans yet? Let Planora do the planning.',
             textAlign: TextAlign.center,
             style: PlanoraTypography.headlineLarge.copyWith(
-              fontSize: 22,
+              fontSize: 21,
             ),
           ),
           const SizedBox(height: 10),
@@ -535,76 +925,9 @@ class _EmptyTripsHero extends StatelessWidget {
           const SizedBox(height: 24),
           PlanoraButton(
             label: 'Enter Destination & Create Trip',
-            icon: LucideIcons.mapPinPlus,
             variant: PlanoraButtonVariant.primary,
+            fullWidth: true,
             onPressed: onCreate,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SavedFolderSpotlight extends StatelessWidget {
-  const _SavedFolderSpotlight({required this.folder, required this.onTap});
-
-  final SavedFolder? folder;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return PlanoraCard(
-      onTap: onTap,
-      child: Row(
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: const BoxDecoration(
-              color: PlanoraColors.accentSoft,
-              borderRadius: PlanoraRadii.mdBorder,
-            ),
-            child: const Icon(
-              LucideIcons.bookmark,
-              size: 20,
-              color: PlanoraColors.accentInk,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'SAVED FOLDER',
-                  style: PlanoraTypography.monoTag.copyWith(
-                    color: PlanoraColors.inkMuted,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  folder?.title ?? 'Create your first Saved Folder',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: PlanoraTypography.titleSmall,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  folder != null
-                      ? '${folder!.spotCount} saved spots · ${folder!.city}'
-                      : 'Collect restaurants, landmarks & cafes',
-                  style: PlanoraTypography.bodySmall.copyWith(
-                    color: PlanoraColors.accentInk,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const Icon(
-            LucideIcons.chevronRight,
-            size: 18,
-            color: PlanoraColors.inkMuted,
           ),
         ],
       ),
@@ -623,25 +946,51 @@ class _TripListCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (tone, barColor) = switch (trip.status) {
-      TripStatus.active => (PlanoraTagTone.coral, PlanoraColors.accent),
-      TripStatus.upcoming => (PlanoraTagTone.sage, PlanoraColors.sage),
-      TripStatus.completed => (PlanoraTagTone.neutral, PlanoraColors.lavender),
-      TripStatus.trashed => (PlanoraTagTone.danger, PlanoraColors.danger),
+    final effStatus = trip.effectiveStatus();
+    final (tone, thumbBg, avatarBg, avatarFg) = switch (effStatus) {
+      TripStatus.active => (
+          PlanoraTagTone.ochre,
+          PlanoraColors.coralSoft,
+          PlanoraColors.coralSoft,
+          PlanoraColors.coral,
+        ),
+      TripStatus.upcoming => (
+          PlanoraTagTone.sage,
+          PlanoraColors.sageSoft,
+          PlanoraColors.sageSoft,
+          PlanoraColors.sageInk,
+        ),
+      TripStatus.completed => (
+          PlanoraTagTone.lavender,
+          PlanoraColors.lavenderSoft,
+          PlanoraColors.lavenderSoft,
+          PlanoraColors.lavender,
+        ),
+      TripStatus.trashed => (
+          PlanoraTagTone.danger,
+          PlanoraColors.dangerSoft,
+          PlanoraColors.dangerSoft,
+          PlanoraColors.danger,
+        ),
     };
 
     final memberList = trip.members.values.toList();
+    final thumbAsset =
+        PlanoraAssets.tripThumbnailAsset(trip.title, trip.destination.city);
+    final customCover = trip.coverPhotoUrl?.trim();
+    final hasCustomCover = customCover != null && customCover.isNotEmpty;
 
     return PlanoraCard(
       onTap: onTap,
+      padding: const EdgeInsets.all(14),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                PlanoraStatusTag(label: trip.status.label, tone: tone),
+                PlanoraStatusTag(label: effStatus.label, tone: tone),
                 const SizedBox(height: 8),
                 Text(
                   trip.title,
@@ -649,125 +998,84 @@ class _TripListCard extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: PlanoraTypography.titleMedium,
                 ),
-                const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.only(left: 10),
-                  decoration: BoxDecoration(
-                    border: Border(
-                      left: BorderSide(color: barColor, width: 2.5),
-                    ),
+                const SizedBox(height: 5),
+                Text(
+                  trip.formattedDateRange,
+                  style: PlanoraTypography.bodySmall.copyWith(
+                    color: PlanoraColors.inkSecondary,
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        trip.formattedDateRange,
-                        style: PlanoraTypography.monoData.copyWith(
-                          fontSize: 11,
-                          color: PlanoraColors.inkSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${trip.stopCount} places · ${trip.destination.city}',
-                        style: PlanoraTypography.monoData.copyWith(
-                          fontSize: 11,
-                          color: PlanoraColors.inkMuted,
-                        ),
-                      ),
-                    ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '${trip.stopCount} places · ${trip.destination.city}',
+                  style: PlanoraTypography.bodySmall.copyWith(
+                    color: PlanoraColors.inkMuted,
                   ),
                 ),
                 const SizedBox(height: 10),
-                Row(
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    ...memberList.take(3).map(
-                          (m) => Container(
-                            width: 24,
-                            height: 24,
-                            margin: const EdgeInsets.only(right: 4),
-                            decoration: BoxDecoration(
-                              color: barColor,
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              m.initials,
-                              style: PlanoraTypography.monoTag.copyWith(
-                                color: Colors.white,
-                                fontSize: 9.5,
-                              ),
-                            ),
-                          ),
-                        ),
-                    if (trip.createdWithAI) ...[
-                      const SizedBox(width: 4),
+                    AnimatedAvatarGroup(
+                      key: ValueKey('trip-card-avatar-group-${trip.id}'),
+                      members: memberList,
+                      ownerUid: trip.createdBy,
+                      maxVisible: 3,
+                      avatarSize: 24,
+                      backgroundColor: avatarBg,
+                      textColor: avatarFg,
+                      ringColor: PlanoraColors.surface,
+                      textStyle: PlanoraTypography.monoTag.copyWith(
+                        color: avatarFg,
+                        fontSize: 10,
+                      ),
+                      alignment: Alignment.centerLeft,
+                    ),
+                    if (trip.createdWithAI)
                       const PlanoraStatusTag(
                         label: 'AI PLAN',
-                        tone: PlanoraTagTone.neutral,
-                        icon: LucideIcons.sparkles,
+                        tone: PlanoraTagTone.lavender,
                       ),
-                    ],
                   ],
                 ),
               ],
             ),
           ),
           const SizedBox(width: 12),
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              color: PlanoraColors.surfaceSecondary,
-              borderRadius: PlanoraRadii.mdBorder,
-              border: Border.all(color: PlanoraColors.border),
+          ClipRRect(
+            borderRadius: PlanoraRadii.mdBorder,
+            child: Container(
+              width: 68,
+              height: 68,
+              padding: hasCustomCover ? EdgeInsets.zero : const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: thumbBg,
+                borderRadius: PlanoraRadii.mdBorder,
+              ),
+              child: hasCustomCover
+                  ? Image.network(
+                      customCover,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Image.asset(thumbAsset, fit: BoxFit.contain),
+                      ),
+                    )
+                  : Image.asset(
+                      thumbAsset,
+                      fit: BoxFit.contain,
+                    ),
             ),
-            child: Icon(
-              LucideIcons.mapPin,
-              size: 24,
-              color: barColor,
-            ),
+          ),
+          const SizedBox(width: 6),
+          const AnimatedNavigationArrow(
+            icon: LucideIcons.chevronRight,
+            size: 18,
+            color: PlanoraColors.accent,
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _FilterChip extends StatelessWidget {
-  const _FilterChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: PlanoraRadii.smBorder,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: selected ? PlanoraColors.ctaDark : PlanoraColors.surface,
-          borderRadius: PlanoraRadii.smBorder,
-          border: Border.all(
-            color: selected ? PlanoraColors.ctaDark : PlanoraColors.border,
-          ),
-        ),
-        child: Text(
-          label,
-          style: PlanoraTypography.labelLarge.copyWith(
-            fontSize: 12,
-            color: selected
-                ? PlanoraColors.ctaDarkInk
-                : PlanoraColors.inkSecondary,
-          ),
-        ),
       ),
     );
   }

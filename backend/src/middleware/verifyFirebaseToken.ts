@@ -48,7 +48,19 @@ export function createVerifyFirebaseToken(
     }
 
     try {
-      req.user = await verifier(token);
+      const verified = await verifier(token);
+      if (verified.emailVerified === false) {
+        next(
+          new AppError(
+            403,
+            'EMAIL_NOT_VERIFIED',
+            'Please verify your email before signing in.',
+          ),
+        );
+        return;
+      }
+
+      req.user = verified;
       next();
     } catch (err) {
       if (err instanceof Error && err.message === 'FIREBASE_ADMIN_UNCONFIGURED') {

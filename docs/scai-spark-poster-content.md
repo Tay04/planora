@@ -119,7 +119,7 @@ Integer minor-unit ledger with live exchange-rate conversion, category/daily ana
 
 **Verified Engineering Milestones (Phases 0–5 Completed):**
 - **Automated Testing:** **37/37** Backend integration & unit tests passed (9 Vitest/Supertest suites); **33/33** Flutter unit & widget tests passed; **0** `tsc` and **0** `flutter analyze` errors.
-- **Accessibility & UI Quality:** **15/15** UI color-contrast pairs verified **WCAG 2.1 AA (`≥ 4.90:1`)**; 100% unified SVG icons; English-only UI; Offline Demo Mode failsafe.
+- **Accessibility & UI Quality:** **15/15** UI color-contrast pairs verified **WCAG 2.1 AA (`≥ 4.90:1`)**; 100% unified SVG icons; English-only UI; live Gemini-to-Groq failover with user-friendly retry feedback.
 - **Cross-Platform Builds & Deployment:** Live Flutter Web & deep-link manifests deployed on Firebase Hosting (`planora-456d0.web.app`); Android Release APK compiled (`62.3 MB`); GitHub Actions CI configured including macOS iOS build verification.
 
 **Recommended Live UI Screenshots to Insert (3–4 compact phone/web frames):**

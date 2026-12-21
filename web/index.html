@@ -20,8 +20,17 @@
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="Planora — AI-powered collaborative travel planner and expense tracker.">
 
+  <!--
+    Standard responsive mobile viewport preserving accessibility & user Pinch-to-Zoom
+    (never uses user-scalable=no or maximum-scale=1.0).
+  -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#F6FAFD">
+  <meta name="format-detection" content="telephone=no">
+
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="Planora">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
@@ -31,6 +40,75 @@
 
   <title>Planora — AI Travel Planner</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #F6FAFD;
+      overscroll-behavior: none;
+      -webkit-text-size-adjust: 100%;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+    }
+    /* Prevent iOS Safari automatic zoom when focusing <16px text inputs WITHOUT
+       disabling user Pinch-to-Zoom. Flutter CanvasKit draws visible text on
+       the canvas; these DOM elements are invisible IME/editing bridges. */
+    input,
+    textarea,
+    select,
+    .flt-text-editing,
+    flt-text-editing-host input,
+    flt-text-editing-host textarea {
+      font-size: 16px !important;
+    }
+    /* Never leave a translucent overlay/backdrop after the native Photo Library
+       or Camera sheet closes on iOS Safari. */
+    flt-glass-pane, flt-scene-host {
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+  </style>
+  <script>
+    (function () {
+      // Enforce >=16px font-size on Flutter's dynamically styled IME inputs so
+      // iOS Safari never triggers automatic input zoom or horizontal shift.
+      function ensureNoAutoZoom(el) {
+        if (!el || !el.tagName) return;
+        var tag = el.tagName.toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          el.style.setProperty('font-size', '16px', 'important');
+        }
+      }
+      document.addEventListener('focusin', function (e) {
+        ensureNoAutoZoom(e.target);
+      }, true);
+
+      // After mobile keyboard dismissal, restore any accidental Safari scroll
+      // offset without interfering with active typing or user pinch-zoom.
+      var resetTimer = null;
+      document.addEventListener('focusout', function () {
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(function () {
+          var active = document.activeElement;
+          var tag = active && active.tagName ? active.tagName.toUpperCase() : '';
+          if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+            if (window.scrollX !== 0 || window.scrollY !== 0) {
+              window.scrollTo(0, 0);
+            }
+            if (document.documentElement) {
+              document.documentElement.scrollLeft = 0;
+            }
+            if (document.body) {
+              document.body.scrollLeft = 0;
+            }
+          }
+        }, 80);
+      }, true);
+    })();
+  </script>
 </head>
 <body>
   <!--

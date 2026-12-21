@@ -1,12 +1,12 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import '../../app/app_providers.dart';
+import '../theme/planora_assets.dart';
 import '../theme/planora_colors.dart';
 import '../theme/planora_tokens.dart';
 import '../theme/planora_typography.dart';
-import '../widgets/planora_status_tag.dart';
 import 'planora_breakpoints.dart';
 
 /// Primary navigation items shared identically across Mobile, Tablet, and Web.
@@ -15,11 +15,13 @@ class PlanoraNavDestination {
     required this.label,
     required this.shortLabel,
     required this.icon,
+    required this.assetPath,
   });
 
   final String label;
   final String shortLabel;
   final IconData icon;
+  final String assetPath;
 }
 
 const List<PlanoraNavDestination> planoraDestinations = [
@@ -27,29 +29,33 @@ const List<PlanoraNavDestination> planoraDestinations = [
     label: 'Plan',
     shortLabel: 'PLAN',
     icon: LucideIcons.compass,
+    assetPath: PlanoraAssets.navPlans,
   ),
   PlanoraNavDestination(
     label: 'Expense',
     shortLabel: 'EXPENSE',
     icon: LucideIcons.wallet,
+    assetPath: PlanoraAssets.navExpenses,
   ),
   PlanoraNavDestination(
     label: 'Ask AI',
     shortLabel: 'ASK AI',
     icon: LucideIcons.sparkles,
+    assetPath: PlanoraAssets.navAskAi,
   ),
   PlanoraNavDestination(
     label: 'Profile',
     shortLabel: 'PROFILE',
     icon: LucideIcons.user,
+    assetPath: PlanoraAssets.navMy,
   ),
 ];
 
 /// Adaptive navigation shell:
-/// - Compact (< 600dp): Structure A docked 4-tab bottom utility bar.
-/// - Medium (600-1023dp): Left NavigationRail (84dp) with hairline divider.
-/// - Expanded (>= 1024dp): Fixed 248dp warm paper sidebar for Flutter Web.
-class PlanoraAdaptiveScaffold extends ConsumerWidget {
+/// - Compact (< 600dp): Crisp white 4-tab bottom navigation bar with custom PNG icons.
+/// - Medium (600-1023dp): Left NavigationRail (88dp) with hairline divider.
+/// - Expanded (>= 1024dp): Fixed 248dp crisp white sidebar for Flutter Web.
+class PlanoraAdaptiveScaffold extends StatelessWidget {
   const PlanoraAdaptiveScaffold({
     super.key,
     required this.navigationShell,
@@ -65,23 +71,13 @@ class PlanoraAdaptiveScaffold extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final layout = context.layoutSize;
-    final isDemoMode = ref.watch(offlineDemoModeProvider);
-
-    final bodyWithBanner = Column(
-      children: [
-        if (isDemoMode) _OfflineDemoBanner(onExit: () {
-          ref.read(offlineDemoModeProvider.notifier).setEnabled(false);
-        }),
-        Expanded(child: navigationShell),
-      ],
-    );
 
     if (layout == PlanoraLayoutSize.compact) {
       return Scaffold(
         backgroundColor: PlanoraColors.canvas,
-        body: SafeArea(bottom: false, child: bodyWithBanner),
+        body: SafeArea(bottom: false, child: navigationShell),
         bottomNavigationBar: _DockedBottomBar(
           currentIndex: navigationShell.currentIndex,
           onSelect: _onSelectIndex,
@@ -100,7 +96,7 @@ class PlanoraAdaptiveScaffold extends ConsumerWidget {
                 onSelect: _onSelectIndex,
               ),
               const VerticalDivider(width: 1),
-              Expanded(child: bodyWithBanner),
+              Expanded(child: navigationShell),
             ],
           ),
         ),
@@ -114,63 +110,10 @@ class PlanoraAdaptiveScaffold extends ConsumerWidget {
         children: [
           _DesktopSidebar(
             currentIndex: navigationShell.currentIndex,
-            isDemoMode: isDemoMode,
             onSelect: _onSelectIndex,
-            onOpenDesignSystem: () => context.push('/design-system'),
-            onToggleDemoMode: () =>
-                ref.read(offlineDemoModeProvider.notifier).toggle(),
           ),
           const VerticalDivider(width: 1),
-          Expanded(child: bodyWithBanner),
-        ],
-      ),
-    );
-  }
-}
-
-class _OfflineDemoBanner extends StatelessWidget {
-  const _OfflineDemoBanner({required this.onExit});
-
-  final VoidCallback onExit;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      decoration: const BoxDecoration(
-        color: PlanoraColors.ochreSoft,
-        border: Border(
-          bottom: BorderSide(color: PlanoraColors.borderStrong),
-        ),
-      ),
-      child: Row(
-        children: [
-          const Icon(LucideIcons.wifiOff, size: 15, color: PlanoraColors.ochreInk),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              'OFFLINE DEMO MODE ACTIVE — Local fixtures only (no live cloud writes)',
-              style: PlanoraTypography.monoTag.copyWith(
-                color: PlanoraColors.ochreInk,
-              ),
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          const SizedBox(width: 8),
-          InkWell(
-            onTap: onExit,
-            borderRadius: PlanoraRadii.tagBorder,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              child: Text(
-                'EXIT',
-                style: PlanoraTypography.monoTag.copyWith(
-                  color: PlanoraColors.inkPrimary,
-                ),
-              ),
-            ),
-          ),
+          Expanded(child: navigationShell),
         ],
       ),
     );
@@ -186,8 +129,13 @@ class _DockedBottomBar extends StatelessWidget {
   final int currentIndex;
   final ValueChanged<int> onSelect;
 
+  static const Duration _indicatorDuration = Duration(milliseconds: 300);
+
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final safeIndex = currentIndex.clamp(0, planoraDestinations.length - 1);
+
     return Container(
       decoration: const BoxDecoration(
         color: PlanoraColors.surface,
@@ -197,54 +145,248 @@ class _DockedBottomBar extends StatelessWidget {
             width: PlanoraStrokes.hairline,
           ),
         ),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x0A1B2B3A),
+            blurRadius: 14,
+            offset: Offset(0, -3),
+          ),
+        ],
       ),
       child: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            children: List.generate(planoraDestinations.length, (index) {
-              final item = planoraDestinations[index];
-              final selected = index == currentIndex;
-              final fg =
-                  selected ? PlanoraColors.accentInk : PlanoraColors.inkMuted;
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: SizedBox(
+            height: 54,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final count = planoraDestinations.length;
+                final tabWidth = constraints.maxWidth / count;
 
-              return Expanded(
-                child: Semantics(
-                  button: true,
-                  selected: selected,
-                  label: item.label,
-                  child: InkWell(
-                    onTap: () => onSelect(index),
-                    borderRadius: PlanoraRadii.smBorder,
-                    child: AnimatedContainer(
-                      duration: PlanoraDurations.fast,
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      decoration: BoxDecoration(
-                        color: selected
-                            ? PlanoraColors.accentSoft
-                            : Colors.transparent,
-                        borderRadius: PlanoraRadii.smBorder,
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(item.icon, size: 19, color: fg),
-                          const SizedBox(height: 4),
-                          Text(
-                            item.shortLabel,
-                            style: PlanoraTypography.monoTag.copyWith(
-                              fontSize: 9.5,
-                              color: fg,
-                            ),
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    // 1. Sliding Active Indicator (rounded soft light-blue pill)
+                    AnimatedPositioned(
+                      key: const ValueKey('bottom-nav-sliding-indicator'),
+                      duration: reduceMotion ? Duration.zero : _indicatorDuration,
+                      curve: Curves.easeOutCubic,
+                      left: safeIndex * tabWidth,
+                      top: 0,
+                      bottom: 0,
+                      width: tabWidth,
+                      child: IgnorePointer(
+                        child: Container(
+                          decoration: const BoxDecoration(
+                            color: PlanoraColors.accentSoft,
+                            borderRadius: PlanoraRadii.mdBorder,
                           ),
-                        ],
+                        ),
+                      ),
+                    ),
+
+                    // 2. Interactive Tabs (Icon Bounce, Tap Feedback & Animated Text)
+                    Row(
+                      children: List.generate(count, (index) {
+                        final item = planoraDestinations[index];
+                        final selected = index == safeIndex;
+
+                        return Expanded(
+                          child: _AnimatedBottomNavTab(
+                            key: ValueKey('bottom-nav-tab-${item.shortLabel}'),
+                            item: item,
+                            selected: selected,
+                            reduceMotion: reduceMotion,
+                            onTap: () {
+                              if (!kIsWeb) {
+                                HapticFeedback.selectionClick();
+                              }
+                              onSelect(index);
+                            },
+                          ),
+                        );
+                      }),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AnimatedBottomNavTab extends StatefulWidget {
+  const _AnimatedBottomNavTab({
+    super.key,
+    required this.item,
+    required this.selected,
+    required this.reduceMotion,
+    required this.onTap,
+  });
+
+  final PlanoraNavDestination item;
+  final bool selected;
+  final bool reduceMotion;
+  final VoidCallback onTap;
+
+  @override
+  State<_AnimatedBottomNavTab> createState() => _AnimatedBottomNavTabState();
+}
+
+class _AnimatedBottomNavTabState extends State<_AnimatedBottomNavTab>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _bounceController;
+  late final Animation<double> _bounceScale;
+  bool _isPressed = false;
+
+  static const Duration _stateDuration = Duration(milliseconds: 260);
+  static const Duration _pressDuration = Duration(milliseconds: 90);
+
+  @override
+  void initState() {
+    super.initState();
+    _bounceController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 340),
+    );
+    _bounceScale = TweenSequence<double>([
+      TweenSequenceItem<double>(
+        tween: Tween<double>(begin: 1.0, end: 0.90)
+            .chain(CurveTween(curve: Curves.easeOut)),
+        weight: 25,
+      ),
+      TweenSequenceItem<double>(
+        tween: Tween<double>(begin: 0.90, end: 1.12)
+            .chain(CurveTween(curve: Curves.easeOutCubic)),
+        weight: 45,
+      ),
+      TweenSequenceItem<double>(
+        tween: Tween<double>(begin: 1.12, end: 1.0)
+            .chain(CurveTween(curve: Curves.easeInOut)),
+        weight: 30,
+      ),
+    ]).animate(_bounceController);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AnimatedBottomNavTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.selected && widget.selected && !widget.reduceMotion) {
+      _triggerBounce();
+    }
+  }
+
+  void _triggerBounce() {
+    if (!mounted || widget.reduceMotion) return;
+    _bounceController.forward(from: 0.0);
+  }
+
+  @override
+  void dispose() {
+    _bounceController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = widget.selected;
+    final reduce = widget.reduceMotion;
+    final fg = selected ? PlanoraColors.accent : PlanoraColors.inkSecondary;
+
+    // -3px vertical lift relative to the 26px icon height when active
+    final targetSlide = selected && !reduce
+        ? const Offset(0, -3.0 / 26.0)
+        : Offset.zero;
+    final targetActiveScale = selected && !reduce ? 1.1 : 1.0;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: widget.item.label,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: PlanoraRadii.mdBorder,
+          splashColor: PlanoraColors.accent.withValues(alpha: 0.08),
+          highlightColor: Colors.transparent,
+          onTapDown: (_) {
+            if (!reduce && mounted) setState(() => _isPressed = true);
+          },
+          onTapUp: (_) {
+            if (_isPressed && mounted) setState(() => _isPressed = false);
+          },
+          onTapCancel: () {
+            if (_isPressed && mounted) setState(() => _isPressed = false);
+          },
+          onTap: () {
+            if (_isPressed && mounted) setState(() => _isPressed = false);
+            _triggerBounce();
+            widget.onTap();
+          },
+          child: AnimatedScale(
+            scale: _isPressed && !reduce ? 0.94 : 1.0,
+            duration: reduce ? Duration.zero : _pressDuration,
+            curve: Curves.easeOut,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedSlide(
+                    offset: targetSlide,
+                    duration: reduce ? Duration.zero : _stateDuration,
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedScale(
+                      scale: targetActiveScale,
+                      duration: reduce ? Duration.zero : _stateDuration,
+                      curve: Curves.easeOutCubic,
+                      child: ScaleTransition(
+                        scale: _bounceScale,
+                        child: AnimatedOpacity(
+                          opacity: selected ? 1.0 : 0.85,
+                          duration: reduce ? Duration.zero : _stateDuration,
+                          curve: Curves.easeOutCubic,
+                          child: Image.asset(
+                            widget.item.assetPath,
+                            width: 26,
+                            height: 26,
+                            fit: BoxFit.contain,
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              );
-            }),
+                  const SizedBox(height: 3),
+                  SizedBox(
+                    height: 14,
+                    child: Center(
+                      child: AnimatedDefaultTextStyle(
+                        duration: reduce ? Duration.zero : _stateDuration,
+                        curve: Curves.easeOutCubic,
+                        style: PlanoraTypography.monoTag.copyWith(
+                          fontSize: 10,
+                          height: 1.2,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                          color: fg,
+                        ),
+                        child: Text(
+                          widget.item.shortLabel,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.fade,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -264,26 +406,23 @@ class _TabletNavRail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 84,
+      width: 88,
       color: PlanoraColors.surface,
       padding: const EdgeInsets.symmetric(vertical: 16),
       child: Column(
         children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: const BoxDecoration(
-              color: PlanoraColors.accent,
-              borderRadius: PlanoraRadii.smBorder,
-            ),
-            child: const Icon(LucideIcons.compass, color: Colors.white, size: 18),
+          Image.asset(
+            PlanoraAssets.brandSymbol,
+            width: 38,
+            height: 38,
+            fit: BoxFit.contain,
           ),
           const SizedBox(height: 24),
           ...List.generate(planoraDestinations.length, (index) {
             final item = planoraDestinations[index];
             final selected = index == currentIndex;
             final fg =
-                selected ? PlanoraColors.accentInk : PlanoraColors.inkMuted;
+                selected ? PlanoraColors.accent : PlanoraColors.inkSecondary;
 
             return Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -293,7 +432,7 @@ class _TabletNavRail extends StatelessWidget {
                 child: AnimatedContainer(
                   duration: PlanoraDurations.fast,
                   width: double.infinity,
-                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(vertical: 9),
                   decoration: BoxDecoration(
                     color: selected
                         ? PlanoraColors.accentSoft
@@ -302,12 +441,20 @@ class _TabletNavRail extends StatelessWidget {
                   ),
                   child: Column(
                     children: [
-                      Icon(item.icon, size: 20, color: fg),
+                      Opacity(
+                        opacity: selected ? 1.0 : 0.85,
+                        child: Image.asset(
+                          item.assetPath,
+                          width: 26,
+                          height: 26,
+                          fit: BoxFit.contain,
+                        ),
+                      ),
                       const SizedBox(height: 4),
                       Text(
                         item.shortLabel,
                         style: PlanoraTypography.monoTag.copyWith(
-                          fontSize: 9,
+                          fontSize: 9.5,
                           color: fg,
                         ),
                       ),
@@ -326,17 +473,11 @@ class _TabletNavRail extends StatelessWidget {
 class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({
     required this.currentIndex,
-    required this.isDemoMode,
     required this.onSelect,
-    required this.onOpenDesignSystem,
-    required this.onToggleDemoMode,
   });
 
   final int currentIndex;
-  final bool isDemoMode;
   final ValueChanged<int> onSelect;
-  final VoidCallback onOpenDesignSystem;
-  final VoidCallback onToggleDemoMode;
 
   @override
   Widget build(BuildContext context) {
@@ -347,35 +488,14 @@ class _DesktopSidebar extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: const BoxDecoration(
-                  color: PlanoraColors.accent,
-                  borderRadius: PlanoraRadii.smBorder,
-                ),
-                child: const Icon(
-                  LucideIcons.compass,
-                  color: Colors.white,
-                  size: 18,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Planora', style: PlanoraTypography.headlineMedium),
-                  Text(
-                    'TRAVEL PLANNER',
-                    style: PlanoraTypography.monoTag.copyWith(
-                      color: PlanoraColors.inkMuted,
-                    ),
-                  ),
-                ],
-              ),
-            ],
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Image.asset(
+              PlanoraAssets.planoraLogo,
+              height: 36,
+              fit: BoxFit.contain,
+              alignment: Alignment.centerLeft,
+            ),
           ),
           const SizedBox(height: 24),
           Text('WORKSPACE', style: PlanoraTypography.monoKicker),
@@ -383,8 +503,6 @@ class _DesktopSidebar extends StatelessWidget {
           ...List.generate(planoraDestinations.length, (index) {
             final item = planoraDestinations[index];
             final selected = index == currentIndex;
-            final fg =
-                selected ? PlanoraColors.accentInk : PlanoraColors.inkSecondary;
 
             return Padding(
               padding: const EdgeInsets.only(bottom: 4),
@@ -395,7 +513,7 @@ class _DesktopSidebar extends StatelessWidget {
                   duration: PlanoraDurations.fast,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
-                    vertical: 11,
+                    vertical: 10,
                   ),
                   decoration: BoxDecoration(
                     color: selected
@@ -408,7 +526,12 @@ class _DesktopSidebar extends StatelessWidget {
                   ),
                   child: Row(
                     children: [
-                      Icon(item.icon, size: 18, color: fg),
+                      Image.asset(
+                        item.assetPath,
+                        width: 24,
+                        height: 24,
+                        fit: BoxFit.contain,
+                      ),
                       const SizedBox(width: 11),
                       Expanded(
                         child: Text(
@@ -416,7 +539,7 @@ class _DesktopSidebar extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: PlanoraTypography.labelLarge.copyWith(
                             color: selected
-                                ? PlanoraColors.inkPrimary
+                                ? PlanoraColors.accentInk
                                 : PlanoraColors.inkSecondary,
                           ),
                         ),
@@ -427,93 +550,7 @@ class _DesktopSidebar extends StatelessWidget {
               ),
             );
           }),
-          const SizedBox(height: 16),
-          const Divider(),
-          const SizedBox(height: 12),
-          Text('SYSTEM', style: PlanoraTypography.monoKicker),
-          const SizedBox(height: 8),
-          InkWell(
-            onTap: onOpenDesignSystem,
-            borderRadius: PlanoraRadii.mdBorder,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              child: Row(
-                children: [
-                  const Icon(
-                    LucideIcons.palette,
-                    size: 18,
-                    color: PlanoraColors.inkSecondary,
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Text(
-                      'Design System',
-                      overflow: TextOverflow.ellipsis,
-                      style: PlanoraTypography.labelLarge.copyWith(
-                        color: PlanoraColors.inkSecondary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
           const Spacer(),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: PlanoraColors.canvas,
-              borderRadius: PlanoraRadii.mdBorder,
-              border: Border.all(color: PlanoraColors.border),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'OFFLINE DEMO',
-                        overflow: TextOverflow.ellipsis,
-                        style: PlanoraTypography.monoKicker,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    PlanoraStatusTag(
-                      label: isDemoMode ? 'ON' : 'OFF',
-                      tone: isDemoMode
-                          ? PlanoraTagTone.ochre
-                          : PlanoraTagTone.neutral,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Toggle local defense mode without network calls.',
-                  style: PlanoraTypography.bodySmall.copyWith(fontSize: 11.5),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton(
-                    onPressed: onToggleDemoMode,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: PlanoraColors.inkPrimary,
-                      side: const BorderSide(color: PlanoraColors.borderStrong),
-                      shape: const RoundedRectangleBorder(
-                        borderRadius: PlanoraRadii.smBorder,
-                      ),
-                    ),
-                    child: Text(
-                      isDemoMode ? 'Exit Demo Mode' : 'Enable Demo Mode',
-                      style: PlanoraTypography.labelLarge.copyWith(fontSize: 12),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
         ],
       ),
     );

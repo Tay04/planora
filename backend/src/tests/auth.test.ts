@@ -6,7 +6,20 @@ describe('Planora BFF Phase 1 Firebase JWT Middleware', () => {
   const app = createApp({
     tokenVerifier: async (token) => {
       if (token === 'valid-test-jwt') {
-        return { uid: 'uid-maya-123', email: 'maya@example.com', name: 'Maya Lin' };
+        return {
+          uid: 'uid-maya-123',
+          email: 'maya@example.com',
+          name: 'Maya Lin',
+          emailVerified: true,
+        };
+      }
+      if (token === 'unverified-test-jwt') {
+        return {
+          uid: 'uid-unverified-456',
+          email: 'unverified@example.com',
+          name: 'New User',
+          emailVerified: false,
+        };
       }
       throw new Error('Invalid token');
     },
@@ -28,7 +41,16 @@ describe('Planora BFF Phase 1 Firebase JWT Middleware', () => {
     expect(res.body.error.code).toBe('AUTH_INVALID_TOKEN');
   });
 
-  it('allows valid Firebase ID token and returns decoded user identity', async () => {
+  it('rejects unverified email accounts with 403 EMAIL_NOT_VERIFIED', async () => {
+    const res = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', 'Bearer unverified-test-jwt');
+    expect(res.status).toBe(403);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.error.code).toBe('EMAIL_NOT_VERIFIED');
+  });
+
+  it('allows valid verified Firebase ID token and returns decoded user identity', async () => {
     const res = await request(app)
       .get('/api/v1/auth/me')
       .set('Authorization', 'Bearer valid-test-jwt');

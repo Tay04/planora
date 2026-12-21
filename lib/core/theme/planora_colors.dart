@@ -1,46 +1,49 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
-/// Immutable color tokens for the Planora Unified Design System (Palette B).
-/// All foreground/background pairs are calibrated for WCAG AA readability.
+/// Immutable color tokens aligned with the Planora UI Design System:
+/// airy sky-tinted canvas, crisp white cards, ocean travel blue primary CTAs,
+/// and soft pastel semantic surfaces (sky, mint, warm cream, lavender, coral).
 abstract final class PlanoraColors {
-  // Surfaces & Backgrounds (Warm Linen & Paper)
-  static const Color canvas = Color(0xFFFAF6F0);
+  // Surfaces & Backgrounds (Airy Sky White & Crisp Cards)
+  static const Color canvas = Color(0xFFF6FAFD);
   static const Color surface = Color(0xFFFFFFFF);
-  static const Color surfaceSecondary = Color(0xFFF3ECE2);
-  static const Color surfaceTertiary = Color(0xFFE8DED0);
+  static const Color surfaceSecondary = Color(0xFFF1F6FA);
+  static const Color surfaceTertiary = Color(0xFFE3EDF6);
 
   // Borders & Hairlines
-  static const Color border = Color(0xFFE7DDD0);
-  static const Color borderStrong = Color(0xFFD5C6B4);
+  static const Color border = Color(0xFFE1EBF3);
+  static const Color borderStrong = Color(0xFFC8D8E6);
 
-  // Espresso Ink Hierarchy
-  static const Color inkPrimary = Color(0xFF1F1916);
-  static const Color inkSecondary = Color(0xFF5E534A);
-  static const Color inkMuted = Color(0xFF72655B); // >= 5.2:1 on canvas & surface
+  // Slate Navy Ink Hierarchy
+  static const Color inkPrimary = Color(0xFF1B2B3A);
+  static const Color inkSecondary = Color(0xFF5A6E82);
+  static const Color inkMuted = Color(0xFF7B8E9F);
 
-  // Primary Brand Accent (Terracotta Coral)
-  static const Color accent = Color(0xFFDF6A50);
-  static const Color accentInk = Color(0xFFB3422B); // >= 4.8:1 AA-safe text on accentSoft & surface
-  static const Color accentSoft = Color(0xFFFCECE7);
-  static const Color accentBorder = Color(0xFFF0CABD);
+  // Primary Brand Accent (Ocean Travel Blue)
+  static const Color accent = Color(0xFF286EA8);
+  static const Color accentInk = Color(0xFF1E5A8D);
+  static const Color accentSoft = Color(0xFFE5F2FC);
+  static const Color accentBorder = Color(0xFFBBD9F2);
 
-  // Secondary Semantic Accent (Botanical Sage)
-  static const Color sage = Color(0xFF4A7C5D);
-  static const Color sageInk = Color(0xFF386549); // AA-safe text on sageSoft
-  static const Color sageSoft = Color(0xFFEAF3ED);
+  // Secondary Semantic Accent (Fresh Mint Green)
+  static const Color sage = Color(0xFF2F855A);
+  static const Color sageInk = Color(0xFF246947);
+  static const Color sageSoft = Color(0xFFE8F6EE);
 
-  // Supporting Editorial Accents
-  static const Color lavender = Color(0xFF7660A0);
-  static const Color lavenderSoft = Color(0xFFF2EEF8);
-  static const Color ochre = Color(0xFFC97A1E);
-  static const Color ochreInk = Color(0xFF9A5A0F);
-  static const Color ochreSoft = Color(0xFFFCF2E0);
+  // Supporting Soft Pastel Accents
+  static const Color lavender = Color(0xFF6B58A6);
+  static const Color lavenderSoft = Color(0xFFF0ECFA);
+  static const Color ochre = Color(0xFFD68924);
+  static const Color ochreInk = Color(0xFF9C5F11);
+  static const Color ochreSoft = Color(0xFFFFF3DD);
 
-  // Error & Destructive
-  static const Color danger = Color(0xFFB8372B); // >= 5.0:1 AA-safe on dangerSoft & surface
+  // Warm Coral / Error & Destructive
+  static const Color coral = Color(0xFFDF6A50);
+  static const Color coralSoft = Color(0xFFFCECE7);
+  static const Color danger = Color(0xFFC9443E);
   static const Color dangerSoft = Color(0xFFFDECEB);
 
-  // High-Contrast Primary Action Surface (Espresso Charcoal)
-  static const Color ctaDark = Color(0xFF221D1A);
-  static const Color ctaDarkInk = Color(0xFFFAF6F0);
+  // Primary Action Surface (Planora Ocean Travel Blue)
+  static const Color ctaDark = Color(0xFF286EA8);
+  static const Color ctaDarkInk = Color(0xFFFFFFFF);
 }

@@ -1,9 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'planora_colors.dart';
 import 'planora_tokens.dart';
 import 'planora_typography.dart';
 
-/// Builds the unified Material 3 theme configured with Planora A+B+D tokens.
+/// Builds the unified Material 3 theme configured with the Planora UI tokens.
 abstract final class PlanoraTheme {
   static ThemeData light() {
     final textTheme = PlanoraTypography.buildTextTheme();
@@ -31,10 +31,10 @@ abstract final class PlanoraTheme {
       onSurfaceVariant: PlanoraColors.inkSecondary,
       outline: PlanoraColors.border,
       outlineVariant: PlanoraColors.borderStrong,
-      shadow: Color(0x1F1F1916),
-      scrim: Color(0x7A1F1916),
-      inverseSurface: PlanoraColors.ctaDark,
-      onInverseSurface: PlanoraColors.ctaDarkInk,
+      shadow: Color(0x181B2B3A),
+      scrim: Color(0x661B2B3A),
+      inverseSurface: PlanoraColors.inkPrimary,
+      onInverseSurface: PlanoraColors.surface,
       inversePrimary: PlanoraColors.accentBorder,
     );
 
@@ -58,6 +58,20 @@ abstract final class PlanoraTheme {
         centerTitle: false,
         titleTextStyle: PlanoraTypography.headlineMedium,
       ),
+      dialogTheme: const DialogThemeData(
+        backgroundColor: PlanoraColors.surface,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(24)),
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: PlanoraColors.surface,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.sheetBorder,
+        ),
+      ),
       cardTheme: const CardThemeData(
         color: PlanoraColors.surface,
         elevation: 0,
@@ -75,7 +89,7 @@ abstract final class PlanoraTheme {
         fillColor: PlanoraColors.surfaceSecondary,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: PlanoraSpacing.md,
-          vertical: PlanoraSpacing.sm,
+          vertical: 14,
         ),
         hintStyle: PlanoraTypography.bodySmall.copyWith(
           color: PlanoraColors.inkMuted,

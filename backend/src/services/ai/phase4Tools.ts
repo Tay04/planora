@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { env } from '../../config/env.js';
 import { AppError } from '../../middleware/errorHandler.js';
 import {
   haversineDistanceMeters,
@@ -47,22 +46,44 @@ export const scanReceiptRequestSchema = z.object({
 });
 
 export const receiptScanResultSchema = z.object({
-  merchant: z.string().trim().min(1).max(120),
-  amount: z.coerce.number().min(0).max(100_000_000),
-  currency: z.string().trim().toUpperCase().min(3).max(4),
-  category: z.string().trim().min(1).max(30),
+  merchant: z.string().trim().max(120).default(''),
+  amount: z.coerce.number().min(0).max(100_000_000).nullable().optional(),
+  subtotal: z.coerce.number().min(0).max(100_000_000).nullable().optional(),
+  tax: z.coerce.number().min(0).max(100_000_000).nullable().optional(),
+  currency: z.string().trim().toUpperCase().max(4).nullable().optional(),
+  category: z.string().trim().max(30).nullable().optional(),
   dateYmd: z.string().trim().nullable().optional(),
   items: z
     .array(
       z.object({
         name: z.string().trim().min(1).max(100),
-        amount: z.coerce.number().min(0).optional(),
+        amount: z.coerce.number().min(0).nullable().optional(),
       }),
     )
     .max(25)
     .default([]),
   confidence: z.enum(['high', 'medium', 'low']).default('medium'),
   notes: z.string().trim().max(300).default(''),
+});
+
+export const visionChatRequestSchema = z.object({
+  imageBase64: z.string().trim().min(16, 'Image payload is required.').max(7_000_000),
+  mimeType: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .refine((m) => ALLOWED_IMAGE_MIMES.has(m), {
+      message: 'Unsupported image format. Please use JPEG, PNG, or WebP.',
+    }),
+  prompt: z.string().trim().max(2000).optional(),
+  conversationContext: z.string().trim().max(1500).optional(),
+});
+
+export const visionChatResultSchema = z.object({
+  reply: z.string().trim().min(1).max(6000),
+  detectedLanguage: z.string().trim().max(60).nullable().optional(),
+  isBlurryOrUnreadable: z.boolean().default(false),
+  suggestions: z.array(z.string().trim().min(1).max(120)).max(4).default([]),
 });
 
 export const translatePhotoRequestSchema = z.object({
@@ -192,7 +213,6 @@ export interface Phase4ToolsOptions {
   geoapify: GeoapifyService;
   openMeteo?: OpenMeteoService;
   fetchFn?: typeof fetch;
-  isMockMode?: () => boolean;
 }
 
 function normalizeExpenseCategory(raw: string): string {
@@ -307,7 +327,6 @@ export class Phase4AiToolsService {
   private readonly geoapify: GeoapifyService;
   private readonly openMeteo?: OpenMeteoService;
   private readonly fetchFn: typeof fetch;
-  private readonly isMockMode: () => boolean;
 
   constructor(options: Phase4ToolsOptions) {
     const gemini = new GeminiProvider();
@@ -317,75 +336,74 @@ export class Phase4AiToolsService {
     this.geoapify = options.geoapify;
     this.openMeteo = options.openMeteo;
     this.fetchFn = options.fetchFn ?? fetch;
-    this.isMockMode = options.isMockMode ?? (() => Boolean(env.AI_MOCK_MODE));
   }
 
   async scanReceipt(
     input: z.infer<typeof scanReceiptRequestSchema>,
     signal?: AbortSignal,
   ) {
-    if (this.isMockMode()) {
-      return {
-        data: {
-          merchant: 'Ichiran Ramen Shibuya',
-          amountMinor: 248000,
-          currency: input.defaultCurrency === 'JPY' ? 'JPY' : 'JPY',
-          category: 'Food',
-          dateYmd: new Date().toISOString().slice(0, 10),
-          items: [
-            { name: 'Tonkotsu Ramen Bowl', amount: 1180 },
-            { name: 'Extra Chashu & Soft Egg', amount: 520 },
-            { name: 'Matcha Almond Pudding', amount: 780 },
-          ],
-          confidence: 'high' as const,
-          notes: 'Mock receipt OCR sample for local/demo verification.',
-          receiptUrl: input.receiptUrl ?? null,
-        },
-        meta: { provider: 'mock-vision', cached: false, isMock: true },
-      };
-    }
-
     const cleanBase64 = stripDataUriPrefix(input.imageBase64);
     const systemPrompt = `You are Planora Receipt OCR. Read the receipt image accurately and return ONLY valid JSON matching:
 {
-  "merchant": "Store or restaurant name in English/Latin characters",
+  "merchant": "Store or restaurant name in English/Latin characters, or empty string if unreadable",
   "amount": 42.50,
-  "currency": "ISO 4217 code such as MYR, SGD, JPY, USD",
+  "subtotal": 40.00,
+  "tax": 2.50,
+  "currency": "ISO 4217 code such as MYR, SGD, JPY, USD, or null if not printed",
   "category": "One of: Food, Transport, Stay, Shopping, Tickets, Activities, Pre-Trip, Other",
   "dateYmd": "YYYY-MM-DD or null if unreadable",
   "items": [{"name": "Item name", "amount": 12.50}],
   "confidence": "high | medium | low",
-  "notes": "Brief English summary of subtotal/tax/service charge if shown"
+  "notes": "Brief English notes about unreadable fields, service charge, or payment method if shown"
 }
-Rules:
-- Never fabricate amounts not visible on the receipt. If total is unclear, set confidence to "low".
-- Use ${input.defaultCurrency} only if the currency symbol/code is not printed on the receipt.`;
+STRICT Rules:
+- Never fabricate amounts, dates, merchants, subtotals, taxes, or items that are not clearly visible on the receipt.
+- If total amount, subtotal, tax, currency, or date cannot be reliably read, set that field to null (or "" for merchant) and set confidence to "low".
+- Extract every visible line item name and amount when legible.`;
 
     try {
       const raw = await this.visionProvider.generateJsonFromImage({
         systemPrompt,
-        userPrompt: `Extract the total paid amount, currency, merchant name, category, and line items from this receipt. Default trip currency if unprinted: ${input.defaultCurrency}.`,
+        userPrompt: `Extract merchant name, expense date, currency, line items, subtotal, tax, total paid amount, category, and notes from this receipt. Trip default currency hint (use only if clearly matching or leave null if unprinted): ${input.defaultCurrency}.`,
         imageBase64: cleanBase64,
         mimeType: input.mimeType === 'image/jpg' ? 'image/jpeg' : input.mimeType,
         signal,
       });
 
       const parsed = parseLooseJson(raw, receiptScanResultSchema);
-      const amountMinor = Math.max(0, Math.round(parsed.amount * 100));
+      const amountMinor =
+        parsed.amount != null && Number.isFinite(parsed.amount)
+          ? Math.max(0, Math.round(parsed.amount * 100))
+          : 0;
+      const subtotalMinor =
+        parsed.subtotal != null && Number.isFinite(parsed.subtotal)
+          ? Math.max(0, Math.round(parsed.subtotal * 100))
+          : null;
+      const taxMinor =
+        parsed.tax != null && Number.isFinite(parsed.tax)
+          ? Math.max(0, Math.round(parsed.tax * 100))
+          : null;
+      const cleanCurrency =
+        parsed.currency && parsed.currency.length >= 3 ? parsed.currency : null;
 
       return {
         data: {
           merchant: parsed.merchant,
           amountMinor,
-          currency: parsed.currency,
-          category: normalizeExpenseCategory(parsed.category),
+          subtotalMinor,
+          taxMinor,
+          currency: cleanCurrency,
+          category: parsed.category ? normalizeExpenseCategory(parsed.category) : null,
           dateYmd: parsed.dateYmd ?? null,
-          items: parsed.items,
+          items: parsed.items.map((item) => ({
+            name: item.name,
+            ...(item.amount != null ? { amount: item.amount } : {}),
+          })),
           confidence: parsed.confidence,
           notes: parsed.notes,
           receiptUrl: input.receiptUrl ?? null,
         },
-        meta: { provider: this.visionProvider.name, cached: false, isMock: false },
+        meta: { provider: this.visionProvider.name, cached: false },
       };
     } catch (err) {
       if (err instanceof RequestCancelledError || err instanceof AppError) throw err;
@@ -398,35 +416,74 @@ Rules:
     }
   }
 
+  /**
+   * Multimodal Ask AI Vision Chat:
+   * - Understands user prompt + image contextually (NOT hardcoded to translation or English).
+   * - Strictly honors the user's requested language and instructions (e.g., Mandarin,
+   *   English, Malay, Japanese, etc.), defaulting to English only when unspecified.
+   * - Preserves layout/items/prices for translations and honestly reports blurry text.
+   */
+  async analyzeImageChat(
+    input: z.infer<typeof visionChatRequestSchema>,
+    signal?: AbortSignal,
+  ) {
+    const cleanBase64 = stripDataUriPrefix(input.imageBase64);
+    const trimmedPrompt = (input.prompt ?? '').trim();
+    const effectiveUserPrompt =
+      trimmedPrompt.length > 0
+        ? trimmedPrompt
+        : 'Analyze this travel photo and tell me what you see, including any helpful travel tips, visible text, or relevant context.';
+
+    const systemPrompt = `You are Planora, a helpful multimodal AI travel assistant. Analyze the user's attached image together with their message and return ONLY valid JSON matching:
+{
+  "reply": "Clear, well-structured response answering the user's request in the language they requested (default to English only if the user did not specify a language)",
+  "detectedLanguage": "Detected source language if text is present in the image, else null",
+  "isBlurryOrUnreadable": false,
+  "suggestions": ["Up to 3 short, relevant follow-up prompts"]
+}
+STRICT Rules:
+- Always follow the user's exact instruction and target language (for example, if they ask "Translate in Mandarin" or "Translate to Chinese", write the translation in clear, natural Simplified Chinese / Mandarin; if they ask for Japanese, Malay, Spanish, or English, respond in that requested language). Only default to English when the user does not specify a target language.
+- Do NOT assume every image is a translation request unless the user asks to translate or the image is purely foreign text/menu/signage without another question.
+- When translating visible text (menus, street signs, transit notices, price lists, tickets):
+  1. Automatically detect the original language and set "detectedLanguage".
+  2. Preserve the original structure, section headings, item names, and visible prices as closely as possible.
+  3. If any part of the image is blurry, cut off, or unreadable, state clearly what cannot be read — NEVER fabricate or guess missing translations or prices.
+- If the image is blurry or contains no legible text when text extraction/translation is requested, set "isBlurryOrUnreadable": true and explain clearly.
+- Keep responses concise, accurate, and grounded strictly in what is visible in the image.`;
+
+    const contextBlock = input.conversationContext?.trim()
+      ? `\nTrip / conversation context: ${input.conversationContext.trim()}`
+      : '';
+
+    try {
+      const raw = await this.visionProvider.generateJsonFromImage({
+        systemPrompt,
+        userPrompt: `${effectiveUserPrompt}${contextBlock}`,
+        imageBase64: cleanBase64,
+        mimeType: input.mimeType === 'image/jpg' ? 'image/jpeg' : input.mimeType,
+        signal,
+      });
+
+      const parsed = parseLooseJson(raw, visionChatResultSchema);
+      return {
+        data: parsed,
+        meta: { provider: this.visionProvider.name, cached: false },
+      };
+    } catch (err) {
+      if (err instanceof RequestCancelledError || err instanceof AppError) throw err;
+      throw new AppError(
+        503,
+        'VISION_PROVIDER_UNAVAILABLE',
+        'AI image analysis is temporarily unavailable. Please try again in a moment.',
+        true,
+      );
+    }
+  }
+
   async translatePhoto(
     input: z.infer<typeof translatePhotoRequestSchema>,
     signal?: AbortSignal,
   ) {
-    if (this.isMockMode()) {
-      return {
-        data: {
-          sourceLanguage: 'Japanese',
-          summary: 'Traditional Kyoto izakaya dinner menu with grilled skewers, noodle bowls, and seasonal drinks.',
-          items: [
-            {
-              original: '鶏もも塩焼き (Tori Momo Shioyaki)',
-              english: 'Charcoal-Grilled Chicken Thigh with Sea Salt',
-              note: 'Savory, lightly salted; gluten-free option.',
-              estimatedPrice: '¥680',
-            },
-            {
-              original: '抹茶わらび餅 (Matcha Warabimochi)',
-              english: 'Uji Matcha Bracken-Starch Mochi',
-              note: 'Served chilled with roasted soybean flour (kinako).',
-              estimatedPrice: '¥550',
-            },
-          ],
-          culturalTip: 'Many Kyoto izakayas include a small table appetizer (otoshi) for ¥300–¥500 per guest.',
-        },
-        meta: { provider: 'mock-vision', cached: false, isMock: true },
-      };
-    }
-
     const cleanBase64 = stripDataUriPrefix(input.imageBase64);
     const systemPrompt = `You are Planora Photo Translator for travelers. Translate the text in this travel photo (menu, street sign, transit board, or ticket) into clear ${input.targetLanguage}. Return ONLY valid JSON:
 {
@@ -457,7 +514,7 @@ Rules:
       const parsed = parseLooseJson(raw, photoTranslationResultSchema);
       return {
         data: parsed,
-        meta: { provider: this.visionProvider.name, cached: false, isMock: false },
+        meta: { provider: this.visionProvider.name, cached: false },
       };
     } catch (err) {
       if (err instanceof RequestCancelledError || err instanceof AppError) throw err;
@@ -533,47 +590,7 @@ Rules:
     const cityHint = input.destinationCity?.trim() || '';
     const countryHint = input.destinationCountry?.trim() || '';
 
-    let extracted: z.infer<typeof parsedPlacesLlmSchema>;
-    let providerName = 'mock-ai';
-    let fallbackUsed = false;
-
-    if (this.isMockMode()) {
-      extracted = {
-        sourceTitle: cityHint ? `Curated ${cityHint} Picks` : 'Parsed Travel Guide',
-        summary: `Extracted 3 real stops from your ${fetchedFromUrl ? 'link' : 'notes'} ready to add to your itinerary.`,
-        detectedCity: cityHint || 'Singapore',
-        places: [
-          {
-            title: cityHint ? `${cityHint} Central Heritage Market` : 'Tiong Bahru Market',
-            category: 'Dining',
-            dayIndex: 1,
-            startTime: '09:30',
-            endTime: '11:00',
-            note: 'Popular morning hawker & local pastry stop extracted from your guide.',
-            address: cityHint || '30 Seng Poh Rd, Singapore',
-          },
-          {
-            title: cityHint ? `${cityHint} Old Town Walk` : 'National Gallery Singapore',
-            category: 'Heritage',
-            dayIndex: 1,
-            startTime: '13:30',
-            endTime: '15:30',
-            note: 'Iconic cultural landmark extracted from your itinerary notes.',
-            address: cityHint || '1 St Andrew\'s Rd, Singapore',
-          },
-          {
-            title: cityHint ? `${cityHint} Waterfront Promenade` : 'Marina Barrage Sunset Lawn',
-            category: 'Nature',
-            dayIndex: Math.min(2, input.maxDays),
-            startTime: '17:30',
-            endTime: '19:00',
-            note: 'Relaxed sunset viewpoint extracted from your guide.',
-            address: cityHint || '8 Marina Gardens Dr, Singapore',
-          },
-        ],
-      };
-    } else {
-      const systemPrompt = `You are Planora Link & Itinerary Parser. Extract real, concrete travel places (attractions, restaurants, cafes, neighborhoods, viewpoints) from the supplied travel guide text. Return ONLY valid JSON:
+    const systemPrompt = `You are Planora Link & Itinerary Parser. Extract real, concrete travel places (attractions, restaurants, cafes, neighborhoods, viewpoints) from the supplied travel guide text. Return ONLY valid JSON:
 {
   "sourceTitle": "Short English title for this guide",
   "summary": "1-2 sentence summary of the extracted stops",
@@ -594,19 +611,18 @@ Rules:
 - Extract 1 to 12 real places actually mentioned in the text; never invent places not in the source.
 - Clamp dayIndex between 1 and ${input.maxDays}.`;
 
-      const userPrompt = [
-        cityHint ? `Trip Destination Context: ${cityHint}${countryHint ? `, ${countryHint}` : ''}` : null,
-        input.url ? `Source URL: ${input.url}` : null,
-        `Source Content:\n${sourceText}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+    const userPrompt = [
+      cityHint ? `Trip Destination Context: ${cityHint}${countryHint ? `, ${countryHint}` : ''}` : null,
+      input.url ? `Source URL: ${input.url}` : null,
+      `Source Content:\n${sourceText}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
-      const generated = await this._runTextWithFallback(systemPrompt, userPrompt, signal);
-      extracted = parseLooseJson(generated.raw, parsedPlacesLlmSchema);
-      providerName = generated.provider;
-      fallbackUsed = generated.fallbackUsed;
-    }
+    const generated = await this._runTextWithFallback(systemPrompt, userPrompt, signal);
+    const extracted = parseLooseJson(generated.raw, parsedPlacesLlmSchema);
+    const providerName = generated.provider;
+    const fallbackUsed = generated.fallbackUsed;
 
     // Ground every extracted place via proximity-biased Geoapify so navigation works immediately
     const effectiveCity = cityHint || extracted.detectedCity;
@@ -673,7 +689,6 @@ Rules:
       meta: {
         provider: providerName,
         fallbackUsed,
-        isMock: this.isMockMode(),
       },
     };
   }
@@ -782,50 +797,7 @@ Rules:
           ],
           weatherWarning,
         },
-        meta: { provider: 'deterministic-judge', fallbackUsed: false, isMock: this.isMockMode() },
-      };
-    }
-
-    if (this.isMockMode()) {
-      const overloaded = busiestCount >= 6;
-      const score = overloaded ? 72 : 88;
-      return {
-        data: {
-          score,
-          verdict: overloaded ? 'Slightly Packed — Good Flow' : 'Well-Balanced Route',
-          summary: `Your ${input.totalDays}-day ${input.destination} plan averages ${avgStopsPerDay} stops/day across ~${estimatedTotalKm} km with realistic neighborhood flow.`,
-          metrics: {
-            totalStops: scheduledStops.length,
-            busiestDay,
-            avgStopsPerDay,
-            estimatedTotalKm,
-          },
-          strengths: [
-            'Nearby cultural landmarks and food stops are clustered logically within the same district.',
-            'Daily start times avoid exhausting dawn departures while preserving peak sightseeing hours.',
-          ],
-          issues: overloaded
-            ? [
-                {
-                  dayIndex: busiestDay,
-                  severity: 'medium' as const,
-                  title: `Day ${busiestDay} has ${busiestCount} stops`,
-                  detail: 'Packing 6+ stops into one day leaves little buffer for meals, queues, or transit.',
-                  fixSuggestion: `Move 1–2 lower-priority stops from Day ${busiestDay} to a lighter day or Unscheduled.`,
-                },
-              ]
-            : [
-                {
-                  dayIndex: busiestDay,
-                  severity: 'low' as const,
-                  title: 'Add a mid-afternoon cafe or rest break',
-                  detail: `Day ${busiestDay} chains back-to-back stops without a dedicated 45-minute recharge window.`,
-                  fixSuggestion: 'Insert a nearby cafe stop around 15:00 to keep energy high for evening activities.',
-                },
-              ],
-          weatherWarning,
-        },
-        meta: { provider: 'mock-ai', fallbackUsed: false, isMock: true },
+        meta: { provider: 'deterministic-judge', fallbackUsed: false },
       };
     }
 
@@ -874,7 +846,6 @@ Rules:
       meta: {
         provider: generated.provider,
         fallbackUsed: generated.fallbackUsed,
-        isMock: false,
       },
     };
   }

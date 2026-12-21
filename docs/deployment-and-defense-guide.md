@@ -39,24 +39,18 @@ flutter build apk --release
 
 ---
 
-## 3. Capstone Defense Rehearsal Script (8-Minute Walkthrough)
+## 3. Capstone Defense Rehearsal Script (8-Minute Live Walkthrough)
 
-### Mode A — Online Live Demo (Recommended Primary Flow)
-1. Start backend locally (`cd C:\Users\xinxi\planora\backend && npm run dev`) or verify Render `/api/v1/health` is warm (visit health URL 2 minutes before defense to avoid cold start!).
-2. **Auth & Empty States**: Sign in with a fresh test account -> show clean Plan, Expense, and Ask AI empty states (zero hardcoded Singapore defaults).
+1. Start backend locally (`cd C:\Users\xinxi\planora\backend && npm run dev`) or verify Render `/api/v1/health` is warm (visit `https://planora-bff.onrender.com/api/v1/health` 2 minutes before defense to avoid cold start).
+2. **Auth & Empty States**: Sign in with a fresh test account -> show clean Plan, Expense, and Ask AI empty states (zero hardcoded default trips or conversations).
 3. **6-Step Travel Taste Wizard**: Open `Profile -> Travel Taste` -> set preferences (e.g., Local Food, Halal-Friendly, Avoid Early 6 AM Starts) -> save.
-4. **Intelligent Ask AI Planning**: Tap **Plan My Trip** -> show conversational slot collection (Specific Dates vs. Flexible Duration 1–30 days, Smart Currency Detection, real-time NDJSON progress states, Gemini -> Groq resilience) -> **Build Itinerary**.
+4. **Intelligent Ask AI Planning**: Tap **Plan My Trip** -> show conversational slot collection (Specific Dates vs. Flexible Duration 1–30 days, Smart Currency Detection, real-time NDJSON progress states, Gemini primary -> Groq automatic failover) -> **Build Itinerary**.
 5. **Plan Detail, Route Map, Navigation & Itinerary Judge**:
    - Switch between **Overview** (`Created with Planora AI` -> `Trip Budget` edit dialog -> `Travel Expense`) and **Day 1** timeline.
    - Tap **Judge Route** (`0–100` score & pacing audit) and **Parse Link** (import Geoapify-grounded stops).
    - Tap a stop's **Navigation** icon to launch verified coordinates in Google Maps.
 6. **Multi-Currency Expense, Receipt OCR & Privacy**:
-   - Open **Expense** -> switch trips rapidly (zero crash) -> tap **AI Log -> Scan Receipt Photo (OCR)** -> review prefilled `LogExpenseModal` (2-decimal keypad + Equal/Exact/Personal split).
+   - Open **Expense** -> switch trips rapidly (zero crash) -> tap **AI Log -> Scan Receipt Photo (OCR)** -> upload a real receipt image and review the prefilled `LogExpenseModal` (2-decimal keypad + Equal/Exact/Personal split).
    - Tap **My Spending** -> show **Overall Spending** Donut & Bar charts + Group Settlement.
    - Tap top-right **Settings** -> show **Record Book Settings** (Personal Spending Privacy toggle + **Invite Friends** 24-hour link).
 7. **Real-Time Collaboration**: Open the `https://planora-456d0.web.app/invite/<token>` link in an Incognito browser / second phone -> join trip -> tap top-left **Back** -> confirm joined trip appears on Main Plan Screen.
-
-### Mode B — Offline Demo Mode (Zero-Network Failsafe)
-- If campus Wi-Fi fails or API quotas are exhausted during defense:
-  1. Tap **"Continue in Offline Demo Mode"** on `AuthScreen`.
-  2. All 3 multi-currency trips (`Singapore SGD`, `Klang MYR`, `Kyoto JPY`) have full stops, coordinates, expenses, charts, Travel Taste wizard, Sample Receipt OCR, Sample Menu Translate, Parse Link, and Itinerary Judge working **100% offline**.

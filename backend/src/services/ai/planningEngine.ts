@@ -11,10 +11,17 @@ import {
   createEmptyPlanningState,
   verifiedDateConfigSchema,
   type AiChatRequest,
+  type AiPrefillHint,
   type TravelInterestCategory,
   type TravelPlanningState,
+  type TravelTasteInput,
   type UiPromptAction,
 } from './schemas.js';
+
+export interface DestinationRecommendationIntent {
+  mode: 'RECOMMEND' | 'SHOW_MORE';
+  regionHint?: string;
+}
 
 export interface PlanningEvaluationResult {
   state: TravelPlanningState;
@@ -24,6 +31,12 @@ export interface PlanningEvaluationResult {
   uiAction: UiPromptAction;
   suggestions: string[];
   currencyOptions: string[];
+  /** AI pre-selected suggestion metadata derived from Profile Travel Preferences (requires Confirm). */
+  prefillHint?: AiPrefillHint | null;
+  /** Set when the user asks for city recommendations or is undecided on destination. */
+  recommendationIntent?: DestinationRecommendationIntent;
+  /** True when the itinerary is already generated and the user sent a follow-up question or tweak. */
+  followUpIntent?: boolean;
   /** Informational note (e.g. "I'll use Japanese Yen (JPY) since you're travelling to Japan."). */
   inferredCurrencyNotice?: string;
 }
@@ -144,6 +157,18 @@ export async function evaluateTravelPlanningTurn(params: {
         ...params.request.planningState,
         travelInterests: [...params.request.planningState.travelInterests],
         additionalPreferences: [...params.request.planningState.additionalPreferences],
+        recommendedDestinations: [
+          ...(params.request.planningState.recommendedDestinations ?? []),
+        ],
+        tripPreferences: params.request.planningState.tripPreferences
+          ? {
+              companions: [...params.request.planningState.tripPreferences.companions],
+              interests: [...params.request.planningState.tripPreferences.interests],
+              surprises: [...params.request.planningState.tripPreferences.surprises],
+              avoidances: [...params.request.planningState.tripPreferences.avoidances],
+              specialNeeds: [...params.request.planningState.tripPreferences.specialNeeds],
+            }
+          : null,
         missingFields: [...params.request.planningState.missingFields],
       }
     : createEmptyPlanningState(params.request.conversationId ?? '', params.userId);
@@ -157,15 +182,43 @@ export async function evaluateTravelPlanningTurn(params: {
 
   const previousQuestion = state.currentQuestion;
   const previousDestination = state.destination;
+  const wasCompleted = state.generationStatus === 'COMPLETED';
   const validationErrors: string[] = [];
   let inferredCurrencyNotice: string | undefined;
   let stateMutated = false;
 
   // ---------------------------------------------------------------------------
-  // 0. Handle explicit structured UI selections (Date Range Picker, Duration Selector, Chips)
+  // 0. Handle explicit structured UI selections (Date Picker, Group Size, Chips, Destination Cards)
   // ---------------------------------------------------------------------------
   const sel = params.request.structuredSelection;
+  let explicitRecommendationIntent: DestinationRecommendationIntent | undefined;
+
   if (sel) {
+    if (sel.selectedDestination) {
+      const sd = sel.selectedDestination;
+      const formatted =
+        sd.city.toLowerCase() === sd.country.toLowerCase() || !sd.country
+          ? sd.city
+          : `${sd.city}, ${sd.country}`;
+      state.destination = formatted;
+      state.pendingCountryOnly = null;
+      if (sd.countryCode) state.countryCode = sd.countryCode.toUpperCase();
+      if (typeof sd.lat === 'number' && Number.isFinite(sd.lat)) {
+        state.destinationLat = sd.lat;
+      }
+      if (typeof sd.lng === 'number' && Number.isFinite(sd.lng)) {
+        state.destinationLng = sd.lng;
+      }
+      const resolvedCur =
+        (sd.destinationCurrency && isSupportedCurrency(sd.destinationCurrency)
+          ? sd.destinationCurrency.toUpperCase()
+          : null) ??
+        detectCurrencyFromCountry(sd.countryCode || sd.country);
+      if (resolvedCur) {
+        state.destinationCurrency = resolvedCur;
+      }
+      stateMutated = true;
+    }
     if (sel.travelDateMode) {
       if (sel.travelDateMode === 'FLEXIBLE_DURATION') {
         state.travelDateMode = 'FLEXIBLE_DURATION';
@@ -191,6 +244,38 @@ export async function evaluateTravelPlanningTurn(params: {
       if (durErr) validationErrors.push(durErr);
       else stateMutated = true;
     }
+    if (sel.groupSize !== undefined) {
+      if (!Number.isInteger(sel.groupSize) || sel.groupSize < 1 || sel.groupSize > 50) {
+        validationErrors.push('Group size must be a whole number of at least 1 traveller.');
+      } else {
+        state.groupSize = sel.groupSize;
+        stateMutated = true;
+      }
+    }
+    if (sel.companionLabel) {
+      const existingPrefs = state.tripPreferences ?? {
+        companions: [],
+        interests: [],
+        surprises: [],
+        avoidances: [],
+        specialNeeds: [],
+      };
+      state.tripPreferences = {
+        ...existingPrefs,
+        companions: [sel.companionLabel],
+      };
+      stateMutated = true;
+    }
+    if (sel.tripPreferences) {
+      state.tripPreferences = {
+        companions: [...sel.tripPreferences.companions],
+        interests: [...sel.tripPreferences.interests],
+        surprises: [...sel.tripPreferences.surprises],
+        avoidances: [...sel.tripPreferences.avoidances],
+        specialNeeds: [...sel.tripPreferences.specialNeeds],
+      };
+      stateMutated = true;
+    }
     if (sel.travelInterests && sel.travelInterests.length > 0) {
       state.travelInterests = Array.from(new Set(sel.travelInterests));
       stateMutated = true;
@@ -203,6 +288,48 @@ export async function evaluateTravelPlanningTurn(params: {
       state.budgetCurrency = sel.budgetCurrency.toUpperCase();
       state.budgetCurrencySource = 'USER_EXPLICIT';
       stateMutated = true;
+    }
+    if (sel.destinationAction === 'REFINE_PREFERENCES') {
+      // If user clicked "Refine Preferences" to open the inline preference editor (no updated prefs yet)
+      if (!sel.tripPreferences && !sel.travelInterests && !sel.regionPreference) {
+        state.currentQuestion = 'refinePreferences';
+        state.validationStatus = 'PENDING';
+        state.generationStatus = 'WAITING_FOR_USER';
+        const effectiveTaste = _effectiveTasteForPrefill(
+          state.tripPreferences,
+          params.request.travelTaste,
+        );
+        return {
+          state,
+          isComplete: false,
+          followUpMessage:
+            'Adjust your preferences for this trip below—your Profile preferences will stay unchanged—and tap Confirm to see updated city recommendations.',
+          uiAction: 'REFINE_PREFERENCES_SELECTOR',
+          suggestions: [],
+          currencyOptions: [],
+          prefillHint: _buildPrefillHint('refinePreferences', effectiveTaste),
+        };
+      }
+      // User confirmed refined preferences -> trigger fresh recommendations!
+      explicitRecommendationIntent = {
+        mode: 'RECOMMEND',
+        regionHint: sel.regionPreference?.trim() || state.pendingCountryOnly || undefined,
+      };
+    } else if (sel.destinationAction === 'SHOW_MORE') {
+      explicitRecommendationIntent = {
+        mode: 'SHOW_MORE',
+        regionHint: sel.regionPreference?.trim() || state.pendingCountryOnly || undefined,
+      };
+    } else if (sel.destinationAction === 'RECOMMEND') {
+      // Fresh recommendation request (e.g. after updating Profile -> Travel Preferences):
+      // Clear stale trip-level preference overrides & previous exclusions while preserving
+      // every already-collected trip field (dates, duration, group size, budget, etc.).
+      state.tripPreferences = null;
+      state.recommendedDestinations = [];
+      explicitRecommendationIntent = {
+        mode: 'RECOMMEND',
+        regionHint: sel.regionPreference?.trim() || state.pendingCountryOnly || undefined,
+      };
     }
   }
 
@@ -233,13 +360,123 @@ export async function evaluateTravelPlanningTurn(params: {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Destination Extraction (Known cities + Country-only detection + Geoapify verification)
+  // 1.5. Post-Itinerary Follow-Up Gate (when itinerary was ALREADY generated)
   // ---------------------------------------------------------------------------
-  const destResult = await _extractDestination(text, state, params.geoapify, previousQuestion);
-  if (destResult.error) {
-    validationErrors.push(destResult.error);
-  } else if (destResult.changed) {
-    stateMutated = true;
+  if (wasCompleted && !sel?.destinationAction && !sel?.selectedDestination) {
+    const asksModifyBudgetOrInterests =
+      /\b(?:modify|change|update|edit|adjust)\s+(?:my\s+)?(?:budget\s+or\s+interests|interests\s+or\s+budget|budget\s+and\s+interests)\b/i.test(
+        lower,
+      );
+    const asksModifyBudgetOnly =
+      /\b(?:modify|change|update|edit|increase|lower|reduce)\s+(?:my\s+)?budget\b/i.test(
+        lower,
+      ) && !/\d/.test(text);
+    const asksModifyInterestsOnly =
+      /\b(?:modify|change|update|edit)\s+(?:my\s+)?(?:travel\s+)?interests?\b/i.test(
+        lower,
+      );
+
+    if (asksModifyBudgetOrInterests && !sel?.travelInterests) {
+      state.currentQuestion = 'travelInterests';
+      state.validationStatus = 'PENDING';
+      state.generationStatus = 'WAITING_FOR_USER';
+      const effectiveTaste = _effectiveTasteForPrefill(
+        state.tripPreferences,
+        params.request.travelTaste,
+      );
+      return {
+        state,
+        isComplete: false,
+        followUpMessage: `Your current plan for ${state.destination ?? 'your trip'} has a budget of ${state.budgetCurrency ?? ''} ${state.budgetAmount?.toLocaleString('en-US') ?? ''} and interests (${state.travelInterests.join(', ')}). Update your interests below and tap Confirm, or type a new budget with currency (for example, "MYR 6000").`,
+        uiAction: 'TRAVEL_INTERESTS_SELECTOR',
+        suggestions: [],
+        currencyOptions: [],
+        prefillHint: _buildPrefillHint('travelInterests', effectiveTaste),
+      };
+    }
+
+    if (asksModifyBudgetOnly) {
+      state.currentQuestion = 'budgetAmount';
+      state.validationStatus = 'PENDING';
+      state.generationStatus = 'WAITING_FOR_USER';
+      return {
+        state,
+        isComplete: false,
+        followUpMessage: `Your current budget for ${state.destination ?? 'this trip'} is ${state.budgetCurrency ?? ''} ${state.budgetAmount?.toLocaleString('en-US') ?? ''}. What new budget and currency would you like to use (for example, "MYR 6000" or "USD 1500")?`,
+        uiAction: 'NONE',
+        suggestions: [],
+        currencyOptions: [],
+      };
+    }
+
+    if (asksModifyInterestsOnly && !sel?.travelInterests) {
+      state.currentQuestion = 'travelInterests';
+      state.validationStatus = 'PENDING';
+      state.generationStatus = 'WAITING_FOR_USER';
+      const effectiveTaste = _effectiveTasteForPrefill(
+        state.tripPreferences,
+        params.request.travelTaste,
+      );
+      return {
+        state,
+        isComplete: false,
+        followUpMessage:
+          'Update your travel interests or trip preferences below and tap Confirm to refresh your itinerary.',
+        uiAction: 'TRAVEL_INTERESTS_SELECTOR',
+        suggestions: [],
+        currencyOptions: [],
+        prefillHint: _buildPrefillHint('travelInterests', effectiveTaste),
+      };
+    }
+
+    const hasExplicitStructuredEdit =
+      Boolean(sel?.travelInterests?.length) ||
+      Boolean(sel?.startDate) ||
+      Boolean(sel?.tripDuration) ||
+      Boolean(sel?.groupSize) ||
+      Boolean(sel?.budgetCurrency) ||
+      Boolean(sel?.budgetType);
+
+    if (!hasExplicitStructuredEdit) {
+      const typedBudgetEdit =
+        /\b(?:budget(?:\s+to|\s+is|\s+of)?|increase\s+budget\s+to|change\s+budget\s+to)\s+/i.test(
+          lower,
+        ) && /\d/.test(text);
+      if (!typedBudgetEdit) {
+        return {
+          state,
+          isComplete: true,
+          followUpIntent: true,
+          uiAction: 'NONE',
+          suggestions: [],
+          currencyOptions: [],
+        };
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Destination Recommendation Intent OR Destination Extraction
+  // ---------------------------------------------------------------------------
+  const detectedRecIntent =
+    explicitRecommendationIntent ??
+    (!sel?.selectedDestination
+      ? _detectDestinationRecommendationIntent(text, lower, state, previousQuestion)
+      : undefined);
+
+  if (!sel?.selectedDestination) {
+    const destResult = await _extractDestination(
+      text,
+      state,
+      params.geoapify,
+      previousQuestion,
+      Boolean(detectedRecIntent),
+    );
+    if (destResult.error) {
+      validationErrors.push(destResult.error);
+    } else if (destResult.changed) {
+      stateMutated = true;
+    }
   }
 
   // If destination changed and currency was destination-inferred, re-infer currency automatically!
@@ -299,17 +536,8 @@ export async function evaluateTravelPlanningTurn(params: {
     }
   }
 
-  // Auto-resolve destination-inferred currency if user already provided an amount earlier and destination just became known
-  if (
-    state.budgetAmount !== null &&
-    !state.budgetCurrency &&
-    state.budgetCurrencySource !== 'AMBIGUOUS_PENDING' &&
-    state.destinationCurrency
-  ) {
-    state.budgetCurrency = state.destinationCurrency;
-    state.budgetCurrencySource = 'DESTINATION_INFERRED';
-    inferredCurrencyNotice = `I'll use ${getCurrencyName(state.destinationCurrency)} (${state.destinationCurrency}) since you're travelling to ${state.destination}.`;
-  }
+  // Never auto-assume budget currency when user only enters a bare amount (e.g., "5000" or "5k").
+  // Currency must always be explicitly specified or confirmed before moving to the next step.
 
   // Solo traveler budget is unambiguously Per Person
   if (state.groupSize === 1 && !state.budgetType && state.budgetAmount !== null) {
@@ -338,6 +566,33 @@ export async function evaluateTravelPlanningTurn(params: {
       uiAction: _uiActionForQuestion(state.currentQuestion),
       suggestions: _suggestionsForQuestion(state.currentQuestion, state),
       currencyOptions: _currencyOptionsForState(state),
+      prefillHint: _buildPrefillHint(
+        state.currentQuestion,
+        _effectiveTasteForPrefill(state.tripPreferences, params.request.travelTaste),
+      ),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7.5. Destination Recommendation Short-Circuit (before demanding a city!)
+  // ---------------------------------------------------------------------------
+  if (detectedRecIntent && (!state.destination || explicitRecommendationIntent)) {
+    // If user explicitly asked for recommendations even when destination wasn't chosen,
+    // allow recommending immediately using all collected context + Profile Travel Preferences.
+    state.missingFields = computeMissingFields(state);
+    state.currentQuestion = 'destination';
+    state.validationStatus = 'PENDING';
+    state.generationStatus = 'SEARCHING_PLACES';
+    return {
+      state,
+      isComplete: false,
+      uiAction: 'DESTINATION_RECOMMENDATIONS',
+      suggestions: [],
+      currencyOptions: [],
+      recommendationIntent: {
+        mode: detectedRecIntent.mode,
+        regionHint: detectedRecIntent.regionHint ?? state.pendingCountryOnly ?? undefined,
+      },
     };
   }
 
@@ -355,6 +610,10 @@ export async function evaluateTravelPlanningTurn(params: {
       uiAction: _uiActionForQuestion(previousQuestion),
       suggestions: _suggestionsForQuestion(previousQuestion, state),
       currencyOptions: _currencyOptionsForState(state),
+      prefillHint: _buildPrefillHint(
+        previousQuestion,
+        _effectiveTasteForPrefill(state.tripPreferences, params.request.travelTaste),
+      ),
     };
   }
 
@@ -370,7 +629,13 @@ export async function evaluateTravelPlanningTurn(params: {
     state.validationStatus = 'PENDING';
     state.generationStatus = 'WAITING_FOR_USER';
 
-    const question = _questionForMissingField(nextField, state);
+    const effectiveTaste = _effectiveTasteForPrefill(
+      state.tripPreferences,
+      params.request.travelTaste,
+    );
+    const prefillHint = _buildPrefillHint(nextField, effectiveTaste);
+
+    const question = _questionForMissingField(nextField, state, prefillHint);
     const message = inferredCurrencyNotice
       ? `${inferredCurrencyNotice} ${question}`
       : question;
@@ -382,6 +647,7 @@ export async function evaluateTravelPlanningTurn(params: {
       uiAction: _uiActionForQuestion(nextField),
       suggestions: _suggestionsForQuestion(nextField, state),
       currencyOptions: _currencyOptionsForState(state),
+      prefillHint,
       inferredCurrencyNotice,
     };
   }
@@ -474,41 +740,49 @@ async function _extractDestination(
   state: TravelPlanningState,
   geoapify: GeoapifyService | undefined,
   previousQuestion: string | null,
+  isRecommendationQuery = false,
 ): Promise<{ changed: boolean; error?: string }> {
   const lower = text.toLowerCase();
 
   // 1. Check known cities first (longest name match first so "kuala lumpur" beats shorter tokens)
-  const cityKeys = Object.keys(KNOWN_CITIES).sort((a, b) => b.length - a.length);
-  for (const key of cityKeys) {
-    const regex = new RegExp(`\\b${_escapeRegex(key)}\\b`, 'i');
-    if (regex.test(lower)) {
-      const info = KNOWN_CITIES[key]!;
-      const formatted =
-        info.city.toLowerCase() === info.country.toLowerCase()
-          ? info.city
-          : `${info.city}, ${info.country}`;
-      const changed = state.destination !== formatted;
-      state.destination = formatted;
-      state.pendingCountryOnly = null;
-      state.countryCode = info.countryCode;
-      state.destinationCurrency = info.currency;
-      return { changed };
+  if (!isRecommendationQuery) {
+    const cityKeys = Object.keys(KNOWN_CITIES).sort((a, b) => b.length - a.length);
+    for (const key of cityKeys) {
+      const regex = new RegExp(`\\b${_escapeRegex(key)}\\b`, 'i');
+      if (regex.test(lower)) {
+        const info = KNOWN_CITIES[key]!;
+        const formatted =
+          info.city.toLowerCase() === info.country.toLowerCase()
+            ? info.city
+            : `${info.city}, ${info.country}`;
+        const changed = state.destination !== formatted;
+        state.destination = formatted;
+        state.pendingCountryOnly = null;
+        state.countryCode = info.countryCode;
+        state.destinationCurrency = info.currency;
+        return { changed };
+      }
     }
   }
 
-  // 2. Check country-only mention (e.g. "I want to visit Japan" -> ask which city!)
+  // 2. Check country-only mention (e.g. "I want to visit Japan" -> ask which city, or scope recommendations!)
   const countryKeys = Object.keys(COUNTRY_ONLY_NAMES).sort((a, b) => b.length - a.length);
   for (const key of countryKeys) {
     const regex = new RegExp(`\\b${_escapeRegex(key)}\\b`, 'i');
     if (regex.test(lower)) {
       const info = COUNTRY_ONLY_NAMES[key]!;
-      if (!state.destination || previousQuestion === 'destination') {
+      if (!state.destination || previousQuestion === 'destination' || isRecommendationQuery) {
         state.pendingCountryOnly = info.country;
         state.countryCode = info.countryCode;
         state.destinationCurrency = detectCurrencyFromCountry(info.countryCode);
         return { changed: true };
       }
     }
+  }
+
+  // When user is asking for destination recommendations, do not attempt Geoapify lookup on conversational text
+  if (isRecommendationQuery) {
+    return { changed: false };
   }
 
   // 3. Explicit destination phrase or direct answer to destination / destinationCity question
@@ -991,20 +1265,25 @@ function _extractBudgetAndCurrency(
   let changed = false;
   let inferredNotice: string | undefined;
 
-  // 1. Budget type detection
-  if (/\b(?:per\s*person|\/person|each|pp|per\s+travell?er|individually)\b/i.test(lower)) {
+  // 1. Budget type detection (natural-language synonyms + case-insensitive)
+  const perPersonPattern =
+    /\b(?:per\s*(?:person|pax|travell?er|head|guest)|\/(?:person|pax|head)|each|pp|individually|a\s+person|for\s+each(?:\s+person)?)\b|每人|一位|一个人/i;
+  const totalGroupPattern =
+    /\b(?:whole\s+group|total(?:\s+group)?|altogether|all\s+together|in\s+total|grand\s+total|combined|group\s+budget|for\s+(?:(?:a|the|our|my)\s+)?(?:whole\s+)?group|for\s+(?:everyone|all(?:\s+of\s+us)?|us(?:\s+all)?|the\s+(?:whole\s+)?(?:family|team|trip|party)))\b|总共|一共|全团|大家一起/i;
+
+  if (perPersonPattern.test(lower)) {
     if (state.budgetType !== 'PER_PERSON') {
       state.budgetType = 'PER_PERSON';
       changed = true;
     }
-  } else if (/\b(?:total(?:\s+group)?|altogether|all\s+together|for\s+(?:everyone|all\s+of\s+us|the\s+group|us\s+all)|combined)\b/i.test(lower)) {
+  } else if (totalGroupPattern.test(lower)) {
     if (state.budgetType !== 'TOTAL_GROUP') {
       state.budgetType = 'TOTAL_GROUP';
       changed = true;
     }
   }
 
-  // 2. Direct answer when confirming ambiguous currency (e.g. "SGD", "USD", "JPY")
+  // 2. Direct answer when confirming ambiguous or unset currency (e.g. "SGD", "USD", "JPY", "RM")
   if (previousQuestion === 'budgetCurrency') {
     const codeMatch = /\b(USD|MYR|SGD|JPY|KRW|THB|EUR|GBP|AUD|NZD|CAD|CHF|CNY|HKD|TWD|IDR|VND|PHP|INR|AED|TRY)\b/i.exec(
       text,
@@ -1026,10 +1305,10 @@ function _extractBudgetAndCurrency(
     }
   }
 
-  // 3. Reject explicit negative budget ("budget is -500", "-1000", "RM -200")
+  // 3. Reject explicit negative budget ("budget is -500", "-1000", "RM -200", "-3k for group")
   if (
     /(?:budget\s*(?:is|of|:)?\s*|rm|usd|myr|sgd|jpy|eur|gbp|[$€£¥₩฿])\s*-\d+/i.test(text) ||
-    (previousQuestion === 'budgetAmount' && /^-\d/.test(text.trim()))
+    (previousQuestion === 'budgetAmount' && /(?:^|\s)-\d/.test(text.trim()))
   ) {
     state.currentQuestion = 'budgetAmount';
     return {
@@ -1038,17 +1317,18 @@ function _extractBudgetAndCurrency(
     };
   }
 
-  // 4. Parse explicit prefixed currency + amount (RM3,000, MYR 3000, S$1,500, US$2k, ¥150,000, €2,000, £1,500, etc.)
+  // 4. Parse explicit prefixed/suffixed currency + amount
+  //    Supports abbreviations like "RM3k", "SGD 2.5k", "Around RM5k total", "US$2k", "5000 THB"
   const explicitPrefix =
-    /\b(RM|MYR|SGD|USD|JPY|KRW|THB|EUR|GBP|AUD|NZD|CAD|CHF|CNY|HKD|TWD|IDR|VND|PHP|INR|AED|TRY|US\$|S\$|A\$|C\$|HK\$|NT\$|NZ\$)\s*([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b/i.exec(
+    /\b(RM|MYR|SGD|USD|JPY|KRW|THB|EUR|GBP|AUD|NZD|CAD|CHF|CNY|HKD|TWD|IDR|VND|PHP|INR|AED|TRY|US\$|S\$|A\$|C\$|HK\$|NT\$|NZ\$)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\b/i.exec(
       text,
     );
-  const symbolPrefix = /([€£¥₩฿₱₹])\s*([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b/.exec(text);
+  const symbolPrefix = /([€£¥₩฿₱₹])\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\b/i.exec(text);
   const suffixCode =
-    /\b([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\s*(MYR|RM|SGD|USD|JPY|KRW|THB|EUR|GBP|AUD|NZD|CAD|CHF|CNY|HKD|TWD|IDR|VND|PHP|INR|AED|TRY|yen|ringgit|baht|won|euros?|pounds?)\b/i.exec(
+    /\b([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\s*(MYR|RM|SGD|USD|JPY|KRW|THB|EUR|GBP|AUD|NZD|CAD|CHF|CNY|HKD|TWD|IDR|VND|PHP|INR|AED|TRY|yen|ringgit|baht|won|euros?|pounds?)\b/i.exec(
       text,
     );
-  const ambiguousDollar = /(?<![A-Za-z])\$([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b/.exec(text);
+  const ambiguousDollar = /(?<![A-Za-z])\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\b/i.exec(text);
 
   let amount: number | null = null;
   let explicitCurrency: string | null = null;
@@ -1067,19 +1347,33 @@ function _extractBudgetAndCurrency(
     amount = _parseCompactNumber(ambiguousDollar[1]!, Boolean(ambiguousDollar[2]));
     ambiguousDollarHit = true;
   } else {
-    // Bare budget mention ("budget is 150,000", "spend 10k", or direct answer when asked for budget)
-    const budgetContext =
-      /\b(?:budget(?:\s+is|\s+of)?|spend(?:ing)?|around|about)\s+(?:is\s+)?([0-9][0-9,]*(?:\.[0-9]+)?)(k)?\b/i.exec(
+    // Natural budget-qualified expressions anywhere in the sentence:
+    // e.g. "3k for group", "3k for a group", "3000 for group", "1.5k per person", "5k whole group", "2.5k each"
+    const budgetQualifiedAmount =
+      /\b([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\s*(?:for\s+(?:(?:a|the|our|my)\s+)?(?:whole\s+)?group|for\s+(?:everyone|all(?:\s+of\s+us)?|us(?:\s+all)?|the\s+(?:whole\s+)?(?:family|team|trip|party))|whole\s+group|total(?:\s+group)?|in\s+total|altogether|all\s+together|combined|per\s*(?:person|pax|travell?er|head|guest)|\/(?:person|pax|head)|each|pp|a\s+person)\b/i.exec(
         text,
       );
-    if (budgetContext) {
+    // Contextual budget phrasing ("budget is 150,000", "spend 10k", "around 3k", "up to 4000")
+    const budgetContext =
+      /\b(?:budget(?:\s+(?:is|of|around|about))?|spend(?:ing)?(?:\s+(?:around|about|up\s+to))?|around|about|roughly|approx(?:imately)?|up\s+to|max(?:imum)?(?:\s+of)?)\s*:?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\b(?!\s*(?:days?|nights?|weeks?|months?|people|persons?|pax|travell?ers?|adults?|kids?|children|friends?|hours?|mins?|minutes?)\b)/i.exec(
+        text,
+      );
+
+    if (budgetQualifiedAmount) {
+      amount = _parseCompactNumber(
+        budgetQualifiedAmount[1]!,
+        Boolean(budgetQualifiedAmount[2]),
+      );
+    } else if (budgetContext) {
       amount = _parseCompactNumber(budgetContext[1]!, Boolean(budgetContext[2]));
     } else if (previousQuestion === 'budgetAmount') {
-      const bareAmount = /^([0-9][0-9,]*(?:\.[0-9]+)?)(k)?(?:\s*(?:per\s*person|total|each))?$/i.exec(
-        text.trim(),
-      );
-      if (bareAmount) {
-        amount = _parseCompactNumber(bareAmount[1]!, Boolean(bareAmount[2]));
+      // Direct answer to the budget question (handles "3000", "3k", "1.5k", "about 3k total", etc.)
+      const bareInReply =
+        /\b([0-9][0-9,]*(?:\.[0-9]+)?)\s*(k)?\b(?!\s*(?:days?|nights?|weeks?|months?|people|persons?|travell?ers?|adults?|kids?|children|friends?)\b)/i.exec(
+          text.trim(),
+        );
+      if (bareInReply) {
+        amount = _parseCompactNumber(bareInReply[1]!, Boolean(bareInReply[2]));
       }
     }
   }
@@ -1103,11 +1397,11 @@ function _extractBudgetAndCurrency(
       // "$" is ambiguous across USD, SGD, AUD, CAD, etc. — ask user to confirm!
       state.budgetCurrency = null;
       state.budgetCurrencySource = 'AMBIGUOUS_PENDING';
-    } else if (state.destinationCurrency) {
-      state.budgetCurrency = state.destinationCurrency;
-      state.budgetCurrencySource = 'DESTINATION_INFERRED';
-      inferredNotice = `I'll use ${getCurrencyName(state.destinationCurrency)} (${state.destinationCurrency}) since you're travelling to ${state.destination ?? 'your destination'}.`;
-    } else {
+    } else if (
+      state.budgetCurrencySource !== 'USER_EXPLICIT' ||
+      !state.budgetCurrency
+    ) {
+      // Bare amount without currency (e.g., "5000", "3k for group") -> NEVER assume currency; ask user explicitly!
       state.budgetCurrency = null;
       state.budgetCurrencySource = 'UNSET';
     }
@@ -1186,10 +1480,11 @@ function _normalizeCurrencyToken(token: string): string {
 function _questionForMissingField(
   field: string,
   state: TravelPlanningState,
+  prefillHint?: AiPrefillHint | null,
 ): string {
   switch (field) {
     case 'destination':
-      return 'Which destination (city and country) would you like to visit?';
+      return 'Which destination (city and country) would you like to visit? If you are undecided, ask me to recommend destinations based on your preferences.';
     case 'destinationCity':
       return `Which city in ${state.pendingCountryOnly ?? 'that country'} would you like to visit?`;
     case 'travelDateMode':
@@ -1201,18 +1496,33 @@ function _questionForMissingField(
     case 'tripDuration':
       return `How many days would you like to spend in ${state.destination ?? 'your destination'}? (1–30 days)`;
     case 'groupSize':
+      if ((prefillHint?.suggestedGroupSize || prefillHint?.suggestedCompanionLabel) && prefillHint?.reason) {
+        return `How many people will be travelling, including yourself? ${prefillHint.reason}`;
+      }
       return 'How many people will be travelling, including yourself?';
     case 'budgetAmount':
       return state.groupSize === 1
-        ? 'What is your travel budget for this trip?'
-        : 'What is your travel budget, and is it per person or a total group budget?';
-    case 'budgetCurrency':
-      return state.budgetCurrencySource === 'AMBIGUOUS_PENDING'
-        ? 'Which currency did you mean by "$"? Please select or type the currency code (for example, USD, SGD, or AUD).'
-        : 'Which currency is your budget in (for example, MYR, SGD, JPY, or USD)?';
+        ? 'What is your travel budget for this trip? Please include the currency (for example, MYR 5000 or USD 1500).'
+        : 'What is your travel budget (with currency), and is it per person or for the whole group?';
+    case 'budgetCurrency': {
+      if (state.budgetCurrencySource === 'AMBIGUOUS_PENDING') {
+        return 'Which currency did you mean by "$"? Please select or type the currency code (for example, USD, SGD, or AUD).';
+      }
+      const formattedAmount = state.budgetAmount?.toLocaleString('en-US') ?? '';
+      if (state.budgetType === 'TOTAL_GROUP') {
+        return `Got it! Your total group budget is ${formattedAmount}. Which currency would you like to use?`;
+      }
+      if (state.budgetType === 'PER_PERSON') {
+        return `Got it! Your per-person budget is ${formattedAmount}. Which currency would you like to use?`;
+      }
+      return `Got it! Your budget is ${formattedAmount}. Which currency would you like to use?`;
+    }
     case 'budgetType':
-      return `Is your budget of ${state.budgetCurrency ?? ''} ${state.budgetAmount?.toLocaleString('en-US') ?? ''} per person or a total budget for all ${state.groupSize} travellers?`;
+      return `Is your budget of ${state.budgetCurrency ?? ''} ${state.budgetAmount?.toLocaleString('en-US') ?? ''} per person or for the whole group (${state.groupSize} travellers)?`;
     case 'travelInterests':
+      if (prefillHint && prefillHint.suggestedInterests.length > 0 && prefillHint.reason) {
+        return `What are your travel interests for this trip? ${prefillHint.reason}`;
+      }
       return 'What are your travel interests? You can choose one or more categories below.';
     default:
       return 'Could you share a bit more detail about your trip preferences?';
@@ -1231,7 +1541,7 @@ function _irrelevantAnswerReply(
     case 'budgetCurrency':
       return 'Please specify a supported 3-letter currency code such as USD, MYR, SGD, JPY, EUR, or GBP.';
     case 'budgetType':
-      return 'Please let me know whether your budget is Per Person or a Total Group budget.';
+      return 'Please let me know whether your budget is Per Person or Whole Group.';
     case 'tripDuration':
       return 'Please enter a trip duration between 1 and 30 days (for example, "5 days" or "two weeks").';
     case 'specificDates':
@@ -1253,12 +1563,16 @@ function _uiActionForQuestion(question: string | null): UiPromptAction {
       return 'SPECIFIC_DATE_RANGE_PICKER';
     case 'tripDuration':
       return 'FLEXIBLE_DURATION_SELECTOR';
+    case 'groupSize':
+      return 'GROUP_SIZE_SELECTOR';
     case 'travelInterests':
       return 'TRAVEL_INTERESTS_SELECTOR';
     case 'budgetType':
       return 'BUDGET_TYPE_SELECTOR';
     case 'budgetCurrency':
       return 'CURRENCY_CONFIRM_SELECTOR';
+    case 'refinePreferences':
+      return 'REFINE_PREFERENCES_SELECTOR';
     default:
       return 'NONE';
   }
@@ -1269,19 +1583,257 @@ function _suggestionsForQuestion(
   state: TravelPlanningState,
 ): string[] {
   switch (question) {
+    case 'destination':
+      return ['Recommend destinations for me'];
     case 'destinationCity':
-      if (state.countryCode === 'JP') return ['Tokyo', 'Kyoto', 'Osaka'];
-      if (state.countryCode === 'KR') return ['Seoul', 'Busan', 'Jeju'];
-      if (state.countryCode === 'TH') return ['Bangkok', 'Chiang Mai', 'Phuket'];
+      if (state.countryCode === 'JP') return ['Tokyo', 'Kyoto', 'Osaka', 'Recommend cities in Japan'];
+      if (state.countryCode === 'KR') return ['Seoul', 'Busan', 'Jeju', 'Recommend cities in South Korea'];
+      if (state.countryCode === 'TH') return ['Bangkok', 'Chiang Mai', 'Phuket', 'Recommend cities in Thailand'];
       if (state.countryCode === 'MY') return ['Kuala Lumpur', 'George Town, Penang', 'Melaka'];
-      return [];
+      return ['Recommend cities for me'];
     case 'groupSize':
-      return ['Solo', '2 travellers', 'Me and 2 friends', 'Family of 4'];
+      return [];
     case 'budgetType':
-      return ['Per Person', 'Total Group'];
+      // Rendered directly via uiAction = BUDGET_TYPE_SELECTOR (Per Person / Whole Group);
+      // never duplicate as suggestion chips.
+      return [];
     default:
       return [];
   }
+}
+
+// =============================================================================
+// Travel Preferences Prefill & Destination Recommendation Intent Helpers
+// =============================================================================
+
+function _effectiveTasteForPrefill(
+  tripPreferences: TravelTasteInput | null | undefined,
+  profileTaste: TravelTasteInput | undefined,
+): TravelTasteInput | undefined {
+  const merged: TravelTasteInput = {
+    companions:
+      tripPreferences && tripPreferences.companions.length > 0
+        ? tripPreferences.companions
+        : (profileTaste?.companions ?? []),
+    interests:
+      tripPreferences && tripPreferences.interests.length > 0
+        ? tripPreferences.interests
+        : (profileTaste?.interests ?? []),
+    surprises:
+      tripPreferences && tripPreferences.surprises.length > 0
+        ? tripPreferences.surprises
+        : (profileTaste?.surprises ?? []),
+    avoidances:
+      tripPreferences && tripPreferences.avoidances.length > 0
+        ? tripPreferences.avoidances
+        : (profileTaste?.avoidances ?? []),
+    specialNeeds:
+      tripPreferences && tripPreferences.specialNeeds.length > 0
+        ? tripPreferences.specialNeeds
+        : (profileTaste?.specialNeeds ?? []),
+  };
+
+  const hasAny =
+    merged.companions.length > 0 ||
+    merged.interests.length > 0 ||
+    merged.surprises.length > 0 ||
+    merged.avoidances.length > 0 ||
+    merged.specialNeeds.length > 0;
+
+  return hasAny ? merged : undefined;
+}
+
+export function mapProfileInterestsToCategories(
+  rawInterests: string[],
+): TravelInterestCategory[] {
+  const mapped = new Set<TravelInterestCategory>();
+  for (const raw of rawInterests) {
+    const low = raw.toLowerCase();
+    if (
+      low.includes('food') ||
+      low.includes('dining') ||
+      low.includes('cafe') ||
+      low.includes('eat')
+    ) {
+      mapped.add('Food');
+    }
+    if (
+      low.includes('heritage') ||
+      low.includes('cultur') ||
+      low.includes('museum') ||
+      low.includes('art') ||
+      low.includes('craft') ||
+      low.includes('shop')
+    ) {
+      mapped.add('Culture');
+    }
+    if (
+      low.includes('nature') ||
+      low.includes('hik') ||
+      low.includes('advent') ||
+      low.includes('outdoor')
+    ) {
+      mapped.add('Adventure');
+    }
+    if (low.includes('night') || low.includes('market') || low.includes('bar')) {
+      mapped.add('Nightlife');
+    }
+    if (
+      low.includes('wellness') ||
+      low.includes('beach') ||
+      low.includes('relax') ||
+      low.includes('slow')
+    ) {
+      mapped.add('Relaxation');
+    }
+  }
+  return Array.from(mapped);
+}
+
+function _mapCompanionsToLabels(companions: string[]): string[] {
+  const out: string[] = [];
+  const addOnce = (label: string) => {
+    if (!out.includes(label)) out.push(label);
+  };
+  for (const raw of companions) {
+    const low = raw.toLowerCase().trim();
+    if (low === 'solo') addOnce('Solo');
+    else if (low.includes('partner') || low.includes('couple')) {
+      addOnce('Partner / Couple');
+    } else if (low === 'friends' || low.includes('friends')) {
+      addOnce('Friends');
+    } else if (low.includes('family')) {
+      addOnce('Family with Kids');
+    }
+  }
+  return out;
+}
+
+function _mapCompanionToGroupSize(companions: string[]): {
+  size: number | null;
+  label: string;
+  labels: string[];
+} | null {
+  const labels = _mapCompanionsToLabels(companions);
+  if (labels.length === 0) return null;
+  const first = labels[0]!;
+  return {
+    size: first === 'Solo' && labels.length === 1 ? 1 : null,
+    label: first,
+    labels,
+  };
+}
+
+function _buildPrefillHint(
+  question: string | null,
+  taste: TravelTasteInput | undefined,
+): AiPrefillHint | null {
+  if (!taste || !question) return null;
+
+  if (question === 'groupSize') {
+    const mapped = _mapCompanionToGroupSize(taste.companions);
+    if (!mapped) return null;
+    const labelSummary = mapped.labels.join(', ');
+    return {
+      source: 'PROFILE',
+      reason: `Pre-selected from your Profile Travel Preferences (${labelSummary}). Choose your travel type and number of travellers, then tap Confirm.`,
+      suggestedGroupSize: mapped.size,
+      suggestedCompanionLabel: mapped.label,
+      suggestedCompanionLabels: mapped.labels,
+      suggestedInterests: [],
+      suggestedSurprises: [],
+      suggestedAvoidances: [],
+      suggestedSpecialNeeds: [],
+    };
+  }
+
+  if (question === 'travelInterests' || question === 'refinePreferences') {
+    const categories = mapProfileInterestsToCategories(taste.interests);
+    const hasExtras =
+      taste.surprises.length > 0 ||
+      taste.avoidances.length > 0 ||
+      taste.specialNeeds.length > 0;
+    const companionMapped = _mapCompanionToGroupSize(taste.companions);
+
+    if (question === 'travelInterests' && categories.length === 0 && !hasExtras) {
+      return null;
+    }
+    if (categories.length === 0 && !hasExtras && !companionMapped) {
+      return null;
+    }
+
+    const reasonParts: string[] = [];
+    if (taste.interests.length > 0) {
+      reasonParts.push(taste.interests.slice(0, 3).join(', '));
+    }
+    if (taste.specialNeeds.length > 0) {
+      reasonParts.push(taste.specialNeeds.slice(0, 2).join(', '));
+    } else if (taste.avoidances.length > 0) {
+      reasonParts.push(`avoiding ${taste.avoidances[0]}`);
+    }
+
+    return {
+      source: 'PROFILE',
+      reason:
+        reasonParts.length > 0
+          ? `Pre-selected from your Profile Travel Preferences (${reasonParts.join(' · ')}). Adjust freely for this trip and tap Confirm.`
+          : 'Pre-selected from your Profile Travel Preferences. Adjust freely for this trip and tap Confirm.',
+      suggestedGroupSize: companionMapped?.size ?? null,
+      suggestedCompanionLabel: companionMapped?.label ?? null,
+      suggestedCompanionLabels: companionMapped?.labels ?? [],
+      suggestedInterests: categories,
+      suggestedSurprises: [...taste.surprises],
+      suggestedAvoidances: [...taste.avoidances],
+      suggestedSpecialNeeds: [...taste.specialNeeds],
+    };
+  }
+
+  return null;
+}
+
+function _detectDestinationRecommendationIntent(
+  text: string,
+  lower: string,
+  state: TravelPlanningState,
+  previousQuestion: string | null,
+): DestinationRecommendationIntent | undefined {
+  // Never hijack an explicit city selection when answering another question unless user explicitly asks for recommendations
+  const explicitShowMore =
+    /\b(show\s+more\s+(?:destinations?|cities|places)|more\s+(?:destinations?|city\s+recommendations?|options))\b/i.test(
+      lower,
+    );
+  if (explicitShowMore) {
+    return { mode: 'SHOW_MORE', regionHint: state.pendingCountryOnly ?? undefined };
+  }
+
+  const hasRecTrigger =
+    /\b(recommend|suggest|ideas?\s+for\s+(?:where|a\s+trip|destinations?)|where\s+should\s+i\s+(?:go|travel|visit)|which\s+(?:city|cities|country|destination|place)s?\s+should\s+i|not\s+sure\s+where|don'?t\s+know\s+where|haven'?t\s+decided\s+(?:on\s+)?(?:a\s+)?(?:destination|where|city)|undecided\s+(?:on\s+)?(?:destination|where)|help\s+me\s+(?:choose|pick|find)\s+(?:a\s+)?(?:destination|city|place)|surprise\s+me|best\s+(?:cities|places|destinations?)\s+(?:in|for|to))\b/i.test(
+      lower,
+    );
+
+  if (!hasRecTrigger) return undefined;
+
+  // If user already chose a city and is answering a non-destination question (like budget), ignore unless clearly asking for destinations
+  if (
+    state.destination &&
+    previousQuestion &&
+    previousQuestion !== 'destination' &&
+    previousQuestion !== 'destinationCity' &&
+    !/\b(destination|cities|where\s+should\s+i\s+go)\b/i.test(lower)
+  ) {
+    return undefined;
+  }
+
+  // Extract optional region / country focus (e.g., "in Japan", "in Southeast Asia", "in Europe")
+  const regionMatch =
+    /\b(?:in|around|across)\s+(southeast\s+asia|east\s+asia|europe|asia|oceania|japan|south\s+korea|korea|thailand|malaysia|vietnam|indonesia|taiwan|italy|france|spain|portugal|australia|new\s+zealand|united\s+kingdom|uk)\b/i.exec(
+      text,
+    );
+
+  return {
+    mode: 'RECOMMEND',
+    regionHint: regionMatch?.[1]?.trim() ?? state.pendingCountryOnly ?? undefined,
+  };
 }
 
 function _currencyOptionsForState(state: TravelPlanningState): string[] {

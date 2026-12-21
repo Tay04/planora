@@ -1,26 +1,29 @@
 import 'package:fl_chart/fl_chart.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
+import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
+import '../../../core/widgets/planora_sliding_tabs.dart';
 import '../../../core/widgets/planora_status_tag.dart';
 import '../../plan_hub/domain/trip_models.dart';
 import '../../plan_hub/presentation/widgets/edit_trip_budget_dialog.dart';
+import '../data/fx_invite_repository.dart';
 import '../domain/expense_models.dart';
 import 'widgets/log_expense_modal.dart';
 
 /// Dedicated Overall Spending Screen (`/expense/:tripId/overview`) inspired by
 /// the uploaded analytics design references in Planora's A+B+D Design System:
-/// - Segmented scope switcher: "My Spending" vs "Group Recorded"
-/// - Total Spending + Budget vs. Actual Spending + Remaining Budget
+/// - Segmented scope switcher: "My Spending" vs "Group Spending"
+/// - Total Spending + Budget vs. Actual Spending + Personal/Group Budget Breakdown
 /// - Spending by Category interactive fl_chart Donut + detailed percentage list
 /// - Daily Spending interactive fl_chart Bar chart (tap bar for exact day total)
 /// - Top Spending Ranking sorted highest-to-lowest with real trip expenses
@@ -49,18 +52,26 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
     'Other': PlanoraColors.inkMuted,
   };
 
-  Future<void> _openEditBudgetDialog(Trip trip, int totalSpendingMinor) async {
+  Future<void> _openEditBudgetDialog(
+    Trip trip,
+    int totalSpendingMinor, {
+    required EditBudgetEntryMode entryMode,
+  }) async {
     final updatedMinor = await showEditTripBudgetDialog(
       context,
       trip: trip,
       currentSpentMinor: totalSpendingMinor,
+      entryMode: entryMode,
     );
     if (updatedMinor != null && mounted) {
-      final currency = trip.ledgerConfig.baseCurrency;
+      final currency = trip.ledgerConfig.settlementCurrency;
+      final label = entryMode == EditBudgetEntryMode.myBudget
+          ? 'My budget'
+          : 'Trip budget';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Trip budget updated to ${ExpenseMath.formatSymbolMinor(updatedMinor, currency)}',
+            '$label updated to ${ExpenseMath.formatSymbolMinor(updatedMinor, currency)}',
           ),
         ),
       );
@@ -110,19 +121,42 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
     }
   }
 
-  /// Computes the amount (in base minor units) attributable to the selected scope.
-  int _scopedAmountMinor(ExpenseItem item, String currentUid) {
-    if (_groupScope) {
-      // Group Recorded: shared expenses with trip companions (non-private & group/split)
-      if (item.isPrivate || item.splitMode == ExpenseSplitMode.personal) {
-        return 0;
-      }
-      return item.baseAmountMinor;
+  String _friendlyExpenseLoadError(Object? error) {
+    final lower = (error ?? '').toString().toLowerCase();
+    if (lower.contains('permission-denied') ||
+        lower.contains('insufficient permissions')) {
+      return 'Unable to load expenses for this trip. Please retry or check your trip access.';
     }
-    if (item.isPrivate) {
-      return item.createdBy == currentUid ? item.baseAmountMinor : 0;
+    if (lower.contains('unavailable') ||
+        lower.contains('network') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('socketexception')) {
+      return 'Connection issue while loading expenses. Please check your internet and try again.';
     }
-    return item.shares[currentUid] ?? 0;
+    return 'Unable to load expenses right now. Please try again.';
+  }
+
+  /// Computes the amount (in unified settlement currency minor units) attributable
+  /// to the selected scope.
+  int _scopedAmountMinor(
+    ExpenseItem item,
+    String currentUid,
+    String settlementCurrency,
+    FxRatesBundle? fxBundle, {
+    required bool isSharedScope,
+  }) {
+    final rate = fxBundle?.strictRateToBase(item.currency);
+    if (isSharedScope) {
+      // Shared Spending: shared expenses only (Equal + Manual); Personal strictly excluded.
+      if (item.isPersonal) return 0;
+      return item.settledMinorFor(settlementCurrency, rateToTarget: rate);
+    }
+    // My Spending: Equal share + Manual share + own Personal expenses.
+    return item.incurredMinorForUser(
+      currentUid,
+      settlementCurrency,
+      rateToTarget: rate,
+    );
   }
 
   @override
@@ -152,18 +186,6 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
           'Overall Spending',
           style: PlanoraTypography.headlineMedium,
         ),
-        actions: [
-          if (tripAsync.value != null)
-            Padding(
-              padding: const EdgeInsets.only(right: 14),
-              child: Center(
-                child: PlanoraStatusTag(
-                  label: tripAsync.value!.ledgerConfig.baseCurrency,
-                  tone: PlanoraTagTone.neutral,
-                ),
-              ),
-            ),
-        ],
       ),
       body: tripAsync.when(
         loading: () => const Center(child: CircularProgressIndicator()),
@@ -182,17 +204,95 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
             return const Center(child: Text('Trip not found'));
           }
 
+          if (expensesAsync.hasError) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: PlanoraCard(
+                    key: const ValueKey('overall-expense-error-card'),
+                    backgroundColor: PlanoraColors.dangerSoft,
+                    borderColor: PlanoraColors.danger,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _friendlyExpenseLoadError(expensesAsync.error),
+                          style: PlanoraTypography.bodySmall.copyWith(
+                            color: PlanoraColors.danger,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        PlanoraButton(
+                          key: const ValueKey('overall-expense-retry-btn'),
+                          label: 'Retry',
+                          icon: LucideIcons.refreshCw,
+                          variant: PlanoraButtonVariant.secondary,
+                          compact: true,
+                          onPressed: () {
+                            ref.invalidate(tripExpensesProvider(trip.id));
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          final isSoloTrip = trip.isSoloTrip;
+          final isSharedScope = !isSoloTrip && _groupScope;
           final allExpenses = expensesAsync.value ?? const <ExpenseItem>[];
-          final currency = trip.ledgerConfig.baseCurrency;
-          final budgetMinor = trip.ledgerConfig.budgetMinor;
+          final currency = trip.ledgerConfig.settlementCurrency;
+          final fxAsync = ref.watch(fxRatesProvider(currency));
+          final fxBundle = fxAsync.value;
+          final budgetBreakdown = trip.resolveBudgetBreakdown(
+            fxRateToSettlement:
+                fxBundle?.strictRateToBase(trip.effectiveBudgetCurrency),
+            currentUid: currentUid,
+          );
+          final budgetFxError = budgetBreakdown.fxConversionMissing &&
+              !fxAsync.isLoading;
+          final budgetMinor = isSharedScope
+              ? budgetBreakdown.groupBudgetMinor
+              : budgetBreakdown.personalBudgetMinor;
+          final isOwner = trip.isOwner(currentUid);
+          final isMember = currentUid.isNotEmpty &&
+              (isOwner ||
+                  trip.memberIds.contains(currentUid) ||
+                  trip.members.containsKey(currentUid));
+          // All members (Owner, Editor, Viewer) can edit their own My Budget;
+          // ONLY Owner can edit Group Budget in Shared Spending.
+          final canEditCurrentBudget = isSharedScope
+              ? isOwner
+              : (isSoloTrip ? isOwner : isMember);
 
           // Build scoped records (excluding 0-amount items for this scope)
           final scopedEntries =
               <({ExpenseItem item, int amountMinor})>[];
+          int mySharedExpensesMinor = 0;
+          int myPersonalExpensesMinor = 0;
           for (final exp in allExpenses) {
-            final amt = _scopedAmountMinor(exp, currentUid);
+            final amt = _scopedAmountMinor(
+              exp,
+              currentUid,
+              currency,
+              fxBundle,
+              isSharedScope: isSharedScope,
+            );
             if (amt > 0) {
               scopedEntries.add((item: exp, amountMinor: amt));
+              if (!isSharedScope) {
+                if (exp.isPersonal) {
+                  myPersonalExpensesMinor += amt;
+                } else {
+                  mySharedExpensesMinor += amt;
+                }
+              }
             }
           }
 
@@ -204,6 +304,17 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
           final budgetRatio = budgetMinor > 0
               ? (totalSpendingMinor / budgetMinor).clamp(0.0, 1.0)
               : (totalSpendingMinor > 0 ? 1.0 : 0.0);
+
+          final dailyBudget = isSharedScope || budgetFxError
+              ? null
+              : ExpenseMath.computeDailyBudget(
+                  personalBudgetMinor: budgetBreakdown.personalBudgetMinor,
+                  myRemainingBudgetMinor: remainingMinor,
+                  totalTripDays: trip.totalDays,
+                  isFlexible: trip.isFlexible,
+                  startDate: trip.startDate,
+                  endDate: trip.endDate,
+                );
 
           // Spending by Category
           final catTotals = <String, int>{};
@@ -231,39 +342,68 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
             scopedEntries,
           )..sort((a, b) => b.amountMinor.compareTo(a.amountMinor));
 
+          // Strict apples-to-apples Reference vs. Actual comparison for linked places
+          final referenceComparisons = ExpenseMath.computeReferenceVsActual(
+            scopedEntries: scopedEntries,
+            settlementCurrency: currency,
+            isSharedScope: isSharedScope,
+            rateForCurrency: (from) => fxBundle?.strictRateToBase(from),
+          );
+
           final budgetAndCategorySection = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               // 1. Total Spending + Budget vs. Actual + Remaining Budget
               PlanoraCard(
                 key: const ValueKey('overall-total-budget-card'),
+                backgroundColor: PlanoraColors.accentSoft,
+                borderColor: PlanoraColors.accentBorder,
                 padding: const EdgeInsets.all(PlanoraSpacing.lg),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
-                        Text(
-                          'TOTAL SPENDING',
-                          style: PlanoraTypography.monoKicker,
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isSharedScope
+                                    ? 'TOTAL SHARED SPENDING'
+                                    : 'MY TOTAL SPENDING',
+                                style: PlanoraTypography.monoKicker.copyWith(
+                                  color: PlanoraColors.accentInk,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                ExpenseMath.formatSymbolMinor(
+                                  totalSpendingMinor,
+                                  currency,
+                                ),
+                                style: PlanoraTypography.displayHero.copyWith(
+                                  fontSize: 32,
+                                  color: PlanoraColors.inkPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${scopedEntries.length} ${scopedEntries.length == 1 ? 'expense' : 'expenses'}',
+                                style: PlanoraTypography.bodySmall,
+                              ),
+                            ],
+                          ),
                         ),
-                        Text(
-                          '${scopedEntries.length} ${scopedEntries.length == 1 ? 'expense' : 'expenses'}',
-                          style: PlanoraTypography.bodySmall,
+                        const SizedBox(width: 8),
+                        Image.asset(
+                          PlanoraAssets.mascotBudget,
+                          width: 72,
+                          height: 72,
+                          fit: BoxFit.contain,
                         ),
                       ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      ExpenseMath.formatSymbolMinor(
-                        totalSpendingMinor,
-                        currency,
-                      ),
-                      style: PlanoraTypography.displayHero.copyWith(
-                        fontSize: 34,
-                        color: PlanoraColors.accentInk,
-                      ),
                     ),
                     const SizedBox(height: 16),
 
@@ -286,7 +426,7 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                         Text(
                           budgetMinor == 0 && totalSpendingMinor > 0
                               ? 'No budget set'
-                              : '${(budgetRatio * 100).round()}% used',
+                              : '${ExpenseMath.formatBudgetUsagePercent(totalSpendingMinor, budgetMinor)} used',
                           style: PlanoraTypography.monoTag.copyWith(
                             color: remainingMinor >= 0
                                 ? PlanoraColors.sageInk
@@ -310,40 +450,156 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                       ),
                     ),
                     const SizedBox(height: 12),
+                    if (budgetFxError) ...[
+                      Container(
+                        key: const ValueKey('budget-fx-error-banner'),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: PlanoraColors.dangerSoft,
+                          borderRadius: PlanoraRadii.mdBorder,
+                          border: Border.all(color: PlanoraColors.danger),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Unable to convert budget from ${trip.effectiveBudgetCurrency} to $currency. Please retry.',
+                                style: PlanoraTypography.bodySmall.copyWith(
+                                  color: PlanoraColors.danger,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            PlanoraButton(
+                              label: 'Retry',
+                              variant: PlanoraButtonVariant.secondary,
+                              compact: true,
+                              onPressed: () {
+                                ref.invalidate(fxRatesProvider(currency));
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
                     Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Expanded(
                           child: _BudgetMetricTile(
                             key: const ValueKey('overall-edit-budget-tile'),
-                            label: 'TRIP BUDGET',
-                            value: ExpenseMath.formatSymbolMinor(
-                              budgetMinor,
-                              currency,
-                            ),
-                            onTap: () =>
-                                _openEditBudgetDialog(trip, totalSpendingMinor),
+                            label: isSharedScope ? 'GROUP BUDGET' : 'MY BUDGET',
+                            value: budgetFxError
+                                ? 'Unavailable'
+                                : ExpenseMath.formatSymbolMinor(
+                                    budgetMinor,
+                                    currency,
+                                  ),
+                            onTap: canEditCurrentBudget
+                                ? () => _openEditBudgetDialog(
+                                      trip,
+                                      totalSpendingMinor,
+                                      entryMode: isSharedScope
+                                          ? EditBudgetEntryMode.groupBudget
+                                          : EditBudgetEntryMode.myBudget,
+                                    )
+                                : null,
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: _BudgetMetricTile(
-                            label: remainingMinor >= 0
-                                ? 'REMAINING BUDGET'
-                                : 'OVER BUDGET',
-                            value: ExpenseMath.formatSymbolMinor(
-                              remainingMinor.abs(),
-                              currency,
-                            ),
-                            valueColor: remainingMinor >= 0
-                                ? PlanoraColors.sageInk
-                                : PlanoraColors.danger,
+                            key: const ValueKey('overall-remaining-budget-tile'),
+                            label: budgetFxError
+                                ? (isSharedScope
+                                    ? 'BUDGET AFTER SHARED SPENDING'
+                                    : 'MY REMAINING BUDGET')
+                                : (remainingMinor >= 0
+                                    ? (isSharedScope
+                                        ? 'BUDGET AFTER SHARED SPENDING'
+                                        : 'MY REMAINING BUDGET')
+                                    : 'OVER BUDGET'),
+                            value: budgetFxError
+                                ? 'Unavailable'
+                                : ExpenseMath.formatSymbolMinor(
+                                    remainingMinor.abs(),
+                                    currency,
+                                  ),
+                            valueColor: budgetFxError
+                                ? PlanoraColors.danger
+                                : (remainingMinor >= 0
+                                    ? PlanoraColors.sageInk
+                                    : PlanoraColors.danger),
                           ),
                         ),
                       ],
                     ),
+                    if (!isSharedScope && !isSoloTrip) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _BudgetMetricTile(
+                              key: const ValueKey('my-shared-expenses-tile'),
+                              label: 'SHARED EXPENSES',
+                              value: ExpenseMath.formatSymbolMinor(
+                                mySharedExpensesMinor,
+                                currency,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _BudgetMetricTile(
+                              key: const ValueKey('my-personal-expenses-tile'),
+                              label: 'PERSONAL EXPENSES',
+                              value: ExpenseMath.formatSymbolMinor(
+                                myPersonalExpensesMinor,
+                                currency,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (isSharedScope) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.only(top: 1),
+                            child: Icon(
+                              LucideIcons.info,
+                              size: 13,
+                              color: PlanoraColors.inkMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Includes shared expenses only. Personal expenses are private.',
+                              key: const ValueKey('group-spending-shared-only-note'),
+                              style: PlanoraTypography.bodySmall.copyWith(
+                                fontSize: 11.5,
+                                color: PlanoraColors.inkSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
+              if (dailyBudget != null && dailyBudget.hasDailyBudget) ...[
+                const SizedBox(height: 14),
+                _DailyBudgetCard(
+                  metrics: dailyBudget,
+                  currency: currency,
+                ),
+              ],
               const SizedBox(height: 14),
 
               // 2. Spending by Category (Donut Chart + Detailed Breakdown List)
@@ -435,16 +691,16 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                           child: Row(
                             children: [
                               Container(
-                                width: 38,
-                                height: 38,
+                                width: 40,
+                                height: 40,
+                                padding: const EdgeInsets.all(6),
                                 decoration: BoxDecoration(
                                   color: color.withValues(alpha: 0.14),
                                   borderRadius: PlanoraRadii.smBorder,
                                 ),
-                                child: Icon(
-                                  expenseCategoryIcon(entry.key),
-                                  size: 17,
-                                  color: color,
+                                child: Image.asset(
+                                  PlanoraAssets.expenseCategoryAsset(entry.key),
+                                  fit: BoxFit.contain,
                                 ),
                               ),
                               const SizedBox(width: 12),
@@ -617,6 +873,44 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                             gridData: const FlGridData(show: false),
                             borderData: FlBorderData(show: false),
                             barTouchData: BarTouchData(
+                              touchTooltipData: BarTouchTooltipData(
+                                getTooltipColor: (_) =>
+                                    Theme.of(context).brightness ==
+                                            Brightness.dark
+                                        ? const Color(0xFF243748)
+                                        : PlanoraColors.accentSoft,
+                                tooltipBorder: BorderSide(
+                                  color: Theme.of(context).brightness ==
+                                          Brightness.dark
+                                      ? PlanoraColors.accentBorder
+                                          .withValues(alpha: 0.45)
+                                      : PlanoraColors.accentBorder,
+                                  width: PlanoraStrokes.hairline,
+                                ),
+                                tooltipBorderRadius: PlanoraRadii.tagBorder,
+                                tooltipPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                tooltipMargin: 8,
+                                fitInsideHorizontally: true,
+                                fitInsideVertically: true,
+                                getTooltipItem:
+                                    (group, groupIndex, rod, rodIndex) {
+                                  final isDark = Theme.of(context).brightness ==
+                                      Brightness.dark;
+                                  return BarTooltipItem(
+                                    rod.toY.toString(),
+                                    PlanoraTypography.monoData.copyWith(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: isDark
+                                          ? const Color(0xFFF0F7FD)
+                                          : PlanoraColors.accentInk,
+                                    ),
+                                  );
+                                },
+                              ),
                               touchCallback: (event, response) {
                                 final idx =
                                     response?.spot?.touchedBarGroupIndex;
@@ -755,67 +1049,94 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
 
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 12),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 26,
-                                  height: 26,
-                                  decoration: BoxDecoration(
-                                    color: badgeBg,
-                                    borderRadius: PlanoraRadii.smBorder,
-                                    border:
-                                        Border.all(color: PlanoraColors.border),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    '$rank',
-                                    style: PlanoraTypography.monoTag.copyWith(
-                                      color: badgeFg,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Container(
-                                  width: 36,
-                                  height: 36,
-                                  decoration: BoxDecoration(
-                                    color: color.withValues(alpha: 0.14),
-                                    borderRadius: PlanoraRadii.smBorder,
-                                  ),
-                                  child: Icon(
-                                    expenseCategoryIcon(exp.category),
-                                    size: 16,
-                                    color: color,
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        exp.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: PlanoraTypography.titleSmall,
-                                      ),
-                                      Text(
-                                        '${exp.category} · ${DateFormat('MMM d').format(exp.spentAt)}',
-                                        style: PlanoraTypography.bodySmall,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                final stackAmountBelow =
+                                    constraints.maxWidth < 280;
+                                final amountWidget = Text(
                                   ExpenseMath.formatSymbolMinor(amt, currency),
+                                  textAlign: TextAlign.right,
                                   style: PlanoraTypography.monoData.copyWith(
                                     color: PlanoraColors.accentInk,
                                   ),
-                                ),
-                              ],
+                                );
+                                return Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      width: 26,
+                                      height: 26,
+                                      margin: const EdgeInsets.only(top: 2),
+                                      decoration: BoxDecoration(
+                                        color: badgeBg,
+                                        borderRadius: PlanoraRadii.smBorder,
+                                        border: Border.all(
+                                          color: PlanoraColors.border,
+                                        ),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        '$rank',
+                                        style:
+                                            PlanoraTypography.monoTag.copyWith(
+                                          color: badgeFg,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Container(
+                                      width: 38,
+                                      height: 38,
+                                      padding: const EdgeInsets.all(5),
+                                      decoration: BoxDecoration(
+                                        color: color.withValues(alpha: 0.14),
+                                        borderRadius: PlanoraRadii.smBorder,
+                                      ),
+                                      child: Image.asset(
+                                        PlanoraAssets.expenseCategoryAsset(
+                                          exp.category,
+                                        ),
+                                        fit: BoxFit.contain,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            exp.title,
+                                            softWrap: true,
+                                            style: PlanoraTypography.titleSmall,
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '${exp.category} · ${DateFormat('MMM d').format(exp.spentAt)}',
+                                            softWrap: true,
+                                            style: PlanoraTypography.bodySmall,
+                                          ),
+                                          if (stackAmountBelow) ...[
+                                            const SizedBox(height: 4),
+                                            Align(
+                                              alignment: Alignment.centerRight,
+                                              child: amountWidget,
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                    if (!stackAmountBelow) ...[
+                                      const SizedBox(width: 10),
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 1),
+                                        child: amountWidget,
+                                      ),
+                                    ],
+                                  ],
+                                );
+                              },
                             ),
                           );
                         },
@@ -823,11 +1144,17 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                   ],
                 ),
               ),
+              if (referenceComparisons.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                _ReferenceVsActualCard(
+                  comparisons: referenceComparisons,
+                  currency: currency,
+                ),
+              ],
             ],
           );
 
-          final settlement = ExpenseMath.computeMinimumCashFlow(allExpenses);
-          final isGroupEmpty = _groupScope && scopedEntries.isEmpty;
+          final isGroupEmpty = isSharedScope && scopedEntries.isEmpty;
 
           return SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 36),
@@ -837,47 +1164,49 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Segmented Scope Switcher: My Spending | Group Recorded
-                    Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 420),
-                        child: Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: BoxDecoration(
-                            color: PlanoraColors.surfaceSecondary,
-                            borderRadius: PlanoraRadii.pillBorder,
-                            border: Border.all(color: PlanoraColors.border),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _ScopeTab(
-                                  key: const ValueKey('scope-my-spending'),
-                                  label: 'My Spending',
-                                  selected: !_groupScope,
-                                  onTap: () => setState(() {
-                                    _groupScope = false;
-                                    _touchedBarIndex = null;
-                                  }),
-                                ),
+                    // Segmented Sliding Scope Switcher: My Spending | Shared Spending (Group Trips only)
+                    if (!isSoloTrip) ...[
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          child: PlanoraSlidingTabs(
+                            key: const ValueKey('overall-scope-sliding-tabs'),
+                            indicatorKey: const ValueKey(
+                              'overall-scope-sliding-indicator',
+                            ),
+                            trackColor: PlanoraColors.surfaceSecondary,
+                            trackBorderColor: PlanoraColors.border,
+                            trackPadding: const EdgeInsets.all(4),
+                            indicatorColor: PlanoraColors.surface,
+                            indicatorBoxShadow: PlanoraShadows.card,
+                            activeTextColor: PlanoraColors.inkPrimary,
+                            inactiveTextColor: PlanoraColors.inkMuted,
+                            tabPadding: const EdgeInsets.symmetric(
+                              vertical: 10,
+                              horizontal: 8,
+                            ),
+                            textStyle: PlanoraTypography.labelLarge
+                                .copyWith(fontSize: 13),
+                            items: const [
+                              PlanoraSlidingTabItem(
+                                key: ValueKey('scope-my-spending'),
+                                label: 'My Spending',
                               ),
-                              Expanded(
-                                child: _ScopeTab(
-                                  key: const ValueKey('scope-group-recorded'),
-                                  label: 'Group Recorded',
-                                  selected: _groupScope,
-                                  onTap: () => setState(() {
-                                    _groupScope = true;
-                                    _touchedBarIndex = null;
-                                  }),
-                                ),
+                              PlanoraSlidingTabItem(
+                                key: ValueKey('scope-group-recorded'),
+                                label: 'Shared Spending',
                               ),
                             ],
+                            selectedIndex: isSharedScope ? 1 : 0,
+                            onSelected: (index) => setState(() {
+                              _groupScope = index == 1;
+                              _touchedBarIndex = null;
+                            }),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
+                      const SizedBox(height: 16),
+                    ],
 
                     if (isGroupEmpty)
                       Center(
@@ -951,14 +1280,6 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
                         const SizedBox(height: 14),
                         dailyAndRankingSection,
                       ],
-                      if (_groupScope) ...[
-                        const SizedBox(height: 14),
-                        _OverallSettlementCard(
-                          trip: trip,
-                          settlement: settlement,
-                          currency: currency,
-                        ),
-                      ],
                     ],
                   ],
                 ),
@@ -971,45 +1292,6 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
   }
 }
 
-class _ScopeTab extends StatelessWidget {
-  const _ScopeTab({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: PlanoraRadii.pillBorder,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: PlanoraDurations.fast,
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? PlanoraColors.surface : Colors.transparent,
-          borderRadius: PlanoraRadii.pillBorder,
-          boxShadow: selected ? PlanoraShadows.card : null,
-        ),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: PlanoraTypography.labelLarge.copyWith(
-            fontSize: 13,
-            color:
-                selected ? PlanoraColors.inkPrimary : PlanoraColors.inkMuted,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _BudgetMetricTile extends StatelessWidget {
   const _BudgetMetricTile({
     super.key,
@@ -1017,60 +1299,72 @@ class _BudgetMetricTile extends StatelessWidget {
     required this.value,
     this.valueColor,
     this.onTap,
+    this.allowWrap = true,
   });
 
   final String label;
   final String value;
   final Color? valueColor;
   final VoidCallback? onTap;
+  final bool allowWrap;
 
   @override
   Widget build(BuildContext context) {
-    final content = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: PlanoraColors.surfaceSecondary,
-        borderRadius: PlanoraRadii.mdBorder,
-        border: Border.all(color: PlanoraColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    final content = LayoutBuilder(
+      builder: (context, constraints) {
+        final isNarrow = constraints.maxWidth < 165;
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: PlanoraColors.surfaceSecondary,
+            borderRadius: PlanoraRadii.mdBorder,
+            border: Border.all(color: PlanoraColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: PlanoraTypography.monoTag.copyWith(
-                    fontSize: 9.5,
-                    color: PlanoraColors.inkMuted,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 2,
+                      softWrap: true,
+                      style: PlanoraTypography.monoTag.copyWith(
+                        fontSize: 9.5,
+                        color: PlanoraColors.inkMuted,
+                      ),
+                    ),
                   ),
+                  if (onTap != null) ...[
+                    const SizedBox(width: 4),
+                    const Icon(
+                      LucideIcons.pencil,
+                      size: 12,
+                      color: PlanoraColors.accentInk,
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                value,
+                maxLines: allowWrap ? null : 1,
+                softWrap: allowWrap,
+                overflow:
+                    allowWrap ? TextOverflow.visible : TextOverflow.ellipsis,
+                style: PlanoraTypography.headlineMedium.copyWith(
+                  fontSize: isNarrow ? 15 : 16,
+                  height: 1.25,
+                  color: valueColor ?? PlanoraColors.inkPrimary,
                 ),
               ),
-              if (onTap != null) ...[
-                const SizedBox(width: 4),
-                const Icon(
-                  LucideIcons.pencil,
-                  size: 12,
-                  color: PlanoraColors.accentInk,
-                ),
-              ],
             ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: PlanoraTypography.headlineMedium.copyWith(
-              fontSize: 16,
-              color: valueColor ?? PlanoraColors.inkPrimary,
-            ),
-          ),
-        ],
-      ),
+        );
+      },
     );
     if (onTap == null) return content;
     return Material(
@@ -1084,23 +1378,178 @@ class _BudgetMetricTile extends StatelessWidget {
   }
 }
 
-class _OverallSettlementCard extends StatelessWidget {
-  const _OverallSettlementCard({
-    required this.trip,
-    required this.settlement,
+class _DailyBudgetCard extends StatelessWidget {
+  const _DailyBudgetCard({
+    required this.metrics,
     required this.currency,
   });
 
-  final Trip trip;
-  final GroupSettlementSummary settlement;
+  final DailyBudgetMetrics metrics;
   final String currency;
 
-  String _name(String uid) => trip.members[uid]?.name ?? 'Traveler';
+  @override
+  Widget build(BuildContext context) {
+    final originalTile = _BudgetMetricTile(
+      key: const ValueKey('daily-budget-original-tile'),
+      label: 'ORIGINAL DAILY BUDGET',
+      value:
+          '${ExpenseMath.formatSymbolMinor(metrics.originalDailyBudgetMinor, currency)} / day',
+      allowWrap: true,
+    );
+    final remainingTile = metrics.showRemainingPerDay
+        ? _BudgetMetricTile(
+            key: const ValueKey('daily-budget-remaining-tile'),
+            label: metrics.isOverBudget
+                ? 'OVER BUDGET'
+                : 'REMAINING BUDGET / DAY',
+            value: metrics.isOverBudget
+                ? ExpenseMath.formatSymbolMinor(
+                    metrics.overBudgetMinor,
+                    currency,
+                  )
+                : '${ExpenseMath.formatSymbolMinor(metrics.remainingPerDayMinor ?? 0, currency)} / day',
+            valueColor: metrics.isOverBudget
+                ? PlanoraColors.danger
+                : PlanoraColors.sageInk,
+            allowWrap: true,
+          )
+        : null;
+
+    return PlanoraCard(
+      key: const ValueKey('overall-daily-budget-card'),
+      padding: const EdgeInsets.all(PlanoraSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                LucideIcons.calendarClock,
+                size: 16,
+                color: PlanoraColors.accentInk,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'DAILY BUDGET',
+                  style: PlanoraTypography.monoKicker.copyWith(
+                    color: PlanoraColors.accentInk,
+                  ),
+                ),
+              ),
+              Text(
+                '${metrics.totalTripDays} ${metrics.totalTripDays == 1 ? 'day' : 'days'}',
+                style: PlanoraTypography.monoTag.copyWith(
+                  color: PlanoraColors.inkMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              // Stack vertically on compact mobile widths so amounts + currency + "/ day"
+              // always fit completely without ellipsis truncation; keep side-by-side on Web.
+              final stackVertically =
+                  remainingTile != null && constraints.maxWidth < 360;
+              if (stackVertically) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    originalTile,
+                    const SizedBox(height: 10),
+                    remainingTile,
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: originalTile),
+                  if (remainingTile != null) ...[
+                    const SizedBox(width: 10),
+                    Expanded(child: remainingTile),
+                  ],
+                ],
+              );
+            },
+          ),
+          if (metrics.isOverBudget) ...[
+            const SizedBox(height: 10),
+            Container(
+              key: const ValueKey('daily-budget-over-warning'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: PlanoraColors.dangerSoft,
+                borderRadius: PlanoraRadii.smBorder,
+                border: Border.all(
+                  color: PlanoraColors.danger.withValues(alpha: 0.4),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    LucideIcons.triangleAlert,
+                    size: 14,
+                    color: PlanoraColors.danger,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'You have exceeded your personal budget by ${ExpenseMath.formatSymbolMinor(metrics.overBudgetMinor, currency)}.',
+                      style: PlanoraTypography.bodySmall.copyWith(
+                        fontSize: 11.5,
+                        color: PlanoraColors.danger,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (metrics.showRemainingPerDay &&
+              metrics.remainingTripDays != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Based on ${metrics.remainingTripDays} remaining ${metrics.remainingTripDays == 1 ? 'day' : 'days'} in your trip.',
+              style: PlanoraTypography.bodySmall.copyWith(
+                fontSize: 11.5,
+                color: PlanoraColors.inkMuted,
+              ),
+            ),
+          ] else if (metrics.isFlexible) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Flexible dates · Remaining budget per day will appear once trip dates are set.',
+              style: PlanoraTypography.bodySmall.copyWith(
+                fontSize: 11.5,
+                color: PlanoraColors.inkMuted,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Concise Reference vs. Actual comparison card on Overall Spending Screen.
+/// Compares only linked place expenses that match category, unit, and currency.
+/// Uses green for within/below reference, orange for above reference, and
+/// neutral blue for date-dependent / "From" starting prices.
+class _ReferenceVsActualCard extends StatelessWidget {
+  const _ReferenceVsActualCard({
+    required this.comparisons,
+    required this.currency,
+  });
+
+  final List<ReferenceActualComparison> comparisons;
+  final String currency;
 
   @override
   Widget build(BuildContext context) {
     return PlanoraCard(
-      key: const ValueKey('overall-settlement-card'),
+      key: const ValueKey('overall-reference-actual-card'),
       padding: const EdgeInsets.all(PlanoraSpacing.lg),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1110,64 +1559,158 @@ class _OverallSettlementCard extends StatelessWidget {
               const Icon(
                 LucideIcons.scale,
                 size: 16,
-                color: PlanoraColors.sageInk,
+                color: PlanoraColors.accentInk,
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'GROUP SETTLEMENT',
-                  style: PlanoraTypography.monoKicker.copyWith(
-                    color: PlanoraColors.sageInk,
+                  'Reference vs. Actual',
+                  style: PlanoraTypography.headlineMedium.copyWith(
+                    fontSize: 18,
                   ),
                 ),
               ),
               PlanoraStatusTag(
-                label: '${settlement.transfers.length} TRANSFERS',
-                tone: PlanoraTagTone.sage,
+                label: '${comparisons.length} LINKED',
+                tone: PlanoraTagTone.neutral,
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          if (settlement.transfers.isEmpty)
-            Text(
-              'Everyone is completely settled up!',
-              style: PlanoraTypography.bodySmall,
-            )
-          else
-            ...settlement.transfers.map((t) {
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: PlanoraColors.sageSoft,
-                    borderRadius: PlanoraRadii.mdBorder,
-                    border: Border.all(
-                      color: PlanoraColors.sage.withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '${_name(t.fromUid)} pays ${_name(t.toUid)}',
-                          style: PlanoraTypography.titleSmall,
-                        ),
-                      ),
-                      Text(
-                        ExpenseMath.formatSymbolMinor(t.amountMinor, currency),
-                        style: PlanoraTypography.monoData.copyWith(
-                          color: PlanoraColors.sageInk,
-                        ),
-                      ),
-                    ],
-                  ),
+          const SizedBox(height: 4),
+          Text(
+            'Matched by place, category, and currency. Unlinked expenses stay in Actual Spending only.',
+            style: PlanoraTypography.bodySmall.copyWith(
+              fontSize: 11.5,
+              color: PlanoraColors.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 12),
+          ...comparisons.map((cmp) {
+            final Color pillBg;
+            final Color pillBorder;
+            final Color pillText;
+            switch (cmp.status) {
+              case ReferenceActualStatus.withinOrBelow:
+                pillBg = PlanoraColors.sageSoft;
+                pillBorder = const Color(0xFFBFE3CA);
+                pillText = PlanoraColors.sageInk;
+              case ReferenceActualStatus.aboveReference:
+                pillBg = PlanoraColors.ochreSoft;
+                pillBorder = PlanoraColors.ochre.withValues(alpha: 0.45);
+                pillText = PlanoraColors.ochreInk;
+              case ReferenceActualStatus.dateDependent:
+              case ReferenceActualStatus.fromPrice:
+                pillBg = PlanoraColors.accentSoft;
+                pillBorder = PlanoraColors.accentBorder;
+                pillText = PlanoraColors.accentInk;
+            }
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Container(
+                key: ValueKey('ref-actual-row-${cmp.expense.id}'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: PlanoraColors.surfaceSecondary,
+                  borderRadius: PlanoraRadii.mdBorder,
+                  border: Border.all(color: PlanoraColors.border),
                 ),
-              );
-            }),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final stackAmountBelow = constraints.maxWidth < 260;
+                    final actualColumn = Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          ExpenseMath.formatSymbolMinor(
+                            cmp.actualMinor,
+                            currency,
+                          ),
+                          textAlign: TextAlign.right,
+                          style: PlanoraTypography.monoData.copyWith(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: PlanoraColors.inkPrimary,
+                          ),
+                        ),
+                        Text(
+                          'Actual',
+                          style: PlanoraTypography.monoTag.copyWith(
+                            fontSize: 10,
+                            color: PlanoraColors.inkMuted,
+                          ),
+                        ),
+                      ],
+                    );
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    cmp.placeName,
+                                    softWrap: true,
+                                    style: PlanoraTypography.titleSmall,
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '${cmp.expense.category} · ${DateFormat('MMM d').format(cmp.expense.spentAt)} · Ref: ${cmp.referenceLabel}',
+                                    softWrap: true,
+                                    style: PlanoraTypography.bodySmall.copyWith(
+                                      fontSize: 11.5,
+                                      color: PlanoraColors.inkSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (!stackAmountBelow) ...[
+                              const SizedBox(width: 10),
+                              actualColumn,
+                            ],
+                          ],
+                        ),
+                        if (stackAmountBelow) ...[
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: actualColumn,
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pillBg,
+                            borderRadius: PlanoraRadii.tagBorder,
+                            border: Border.all(color: pillBorder),
+                          ),
+                          child: Text(
+                            cmp.statusLabel,
+                            softWrap: true,
+                            style: PlanoraTypography.monoTag.copyWith(
+                              fontSize: 10.5,
+                              color: pillText,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            );
+          }),
         ],
       ),
     );

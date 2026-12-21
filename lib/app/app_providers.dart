@@ -15,64 +15,21 @@ import '../features/plan_hub/domain/trip_models.dart';
 import '../features/profile/data/profile_repository.dart';
 import '../features/profile/domain/user_profile.dart';
 
-/// Controls the independent client-side Offline Demo Mode.
-/// Kept strictly separate from live Firebase mode and backend AI_MOCK_MODE.
-class OfflineDemoModeNotifier extends Notifier<bool> {
-  @override
-  bool build() => false;
-
-  void toggle() => state = !state;
-
-  void setEnabled(bool enabled) => state = enabled;
-}
-
-final offlineDemoModeProvider =
-    NotifierProvider<OfflineDemoModeNotifier, bool>(
-  OfflineDemoModeNotifier.new,
-);
-
-/// Singleton demo repository instances so edits persist while Demo Mode is active.
-final _demoAuthRepoProvider = Provider<OfflineDemoAuthRepository>(
-  (ref) => OfflineDemoAuthRepository(),
-);
-final _demoProfileRepoProvider = Provider<OfflineDemoProfileRepository>(
-  (ref) => OfflineDemoProfileRepository(),
-);
-final _demoTripRepoProvider = Provider<OfflineDemoTripRepository>(
-  (ref) => OfflineDemoTripRepository(),
-);
-final _demoAiConvRepoProvider = Provider<OfflineDemoAiConversationRepository>(
-  (ref) => OfflineDemoAiConversationRepository(),
-);
-final _demoExpenseRepoProvider = Provider<OfflineDemoExpenseRepository>(
-  (ref) => OfflineDemoExpenseRepository(),
-);
-
-/// Active AuthRepository — swaps cleanly between Offline Demo Mode and Firebase Auth.
+/// Active AuthRepository backed by live Firebase Authentication.
 final authRepositoryProvider = Provider<AuthRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return ref.watch(_demoAuthRepoProvider);
   if (FirebaseBootstrap.isReady) {
     return FirebaseAuthRepository(FirebaseAuth.instance);
   }
   return UnconfiguredAuthRepository();
 });
 
-/// Active ProfileRepository.
+/// Active ProfileRepository backed by live Cloud Firestore.
 final profileRepositoryProvider = Provider<ProfileRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo || !FirebaseBootstrap.isReady) {
-    return ref.watch(_demoProfileRepoProvider);
-  }
   return FirestoreProfileRepository(FirebaseFirestore.instance);
 });
 
-/// Active TripRepository.
+/// Active TripRepository backed by live Cloud Firestore.
 final tripRepositoryProvider = Provider<TripRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo || !FirebaseBootstrap.isReady) {
-    return ref.watch(_demoTripRepoProvider);
-  }
   return FirestoreTripRepository(FirebaseFirestore.instance);
 });
 
@@ -88,6 +45,16 @@ final userProfileProvider = StreamProvider<UserProfile?>((ref) {
   if (user == null) return Stream<UserProfile?>.value(null);
   final repo = ref.watch(profileRepositoryProvider);
   return repo.watchProfile(user.uid);
+});
+
+/// Real-time non-PII public avatar mirror (`user_avatars/{uid}`) so every member's
+/// latest Profile Photo propagates live across all screens and collaborator devices.
+final userAvatarProvider =
+    StreamProvider.family<UserAvatarData?, String>((ref, uid) {
+  final trimmed = uid.trim();
+  if (trimmed.isEmpty) return Stream<UserAvatarData?>.value(null);
+  final repo = ref.watch(profileRepositoryProvider);
+  return repo.watchUserAvatar(trimmed);
 });
 
 /// Active (non-trashed) trips stream.
@@ -127,40 +94,37 @@ final tripStopsProvider =
   return repo.watchStops(tripId);
 });
 
+/// Real saved version history snapshots stream for a trip (`trips/{tripId}/versions`).
+final tripVersionsProvider =
+    StreamProvider.family<List<TripVersionSnapshot>, String>((ref, tripId) {
+  final repo = ref.watch(tripRepositoryProvider);
+  return repo.watchVersions(tripId);
+});
+
 /// Shared Dio API client for Express BFF calls (`/api/v1/*`).
 final planoraApiClientProvider = Provider<PlanoraApiClient>(
   (ref) => PlanoraApiClient(),
 );
 
-/// Active Geo & Weather repository (swaps cleanly between Offline Demo Mode and Live BFF).
+/// Active Geo & Weather repository backed by the live Planora Express BFF.
 final geoWeatherRepositoryProvider = Provider<GeoWeatherRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return OfflineDemoGeoWeatherRepository();
   return LiveGeoWeatherRepository(ref.watch(planoraApiClientProvider));
 });
 
-/// Active Ask AI repository (swaps cleanly between Offline Demo Mode and Live BFF).
+/// Active Ask AI repository backed by the live Planora Express BFF (Gemini -> Groq fallback).
 final askAiRepositoryProvider = Provider<AskAiRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return OfflineDemoAskAiRepository();
   return LiveAskAiRepository(ref.watch(planoraApiClientProvider));
 });
 
 /// Active Phase 4 Advanced AI & Vision repository (Receipt OCR, Photo Translate,
 /// Parse Link, Itinerary Judge, and Cloudinary signed uploads).
 final phase4ToolsRepositoryProvider = Provider<Phase4ToolsRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return OfflineDemoPhase4ToolsRepository();
   return LivePhase4ToolsRepository(ref.watch(planoraApiClientProvider));
 });
 
 /// Strictly UID-isolated Ask AI conversation persistence repository.
 final aiConversationRepositoryProvider =
     Provider<AiConversationRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo || !FirebaseBootstrap.isReady) {
-    return ref.watch(_demoAiConvRepoProvider);
-  }
   return FirestoreAiConversationRepository(FirebaseFirestore.instance);
 });
 
@@ -213,45 +177,42 @@ final dayWeatherProvider =
   );
 });
 
-/// Active Expense repository (Firestore dual-query private/group sync vs Offline Demo).
+/// Active Expense repository backed by live Cloud Firestore dual-query sync.
 final expenseRepositoryProvider = Provider<ExpenseRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo || !FirebaseBootstrap.isReady) {
-    return ref.watch(_demoExpenseRepoProvider);
-  }
   return FirestoreExpenseRepository(FirebaseFirestore.instance);
 });
 
 /// Real-time Expense stream for a given trip ID.
-/// Honors per-user Privacy Settings (`personalVisibilityByUid`) while keeping
-/// Group and Split expenses shared across all trip members.
+/// Merges shared (`group`) trip expenses with ONLY the signed-in user's own
+/// private personal expenses (`createdBy == user.uid`).
 final tripExpensesProvider =
     StreamProvider.family<List<ExpenseItem>, String>((ref, tripId) {
   final user = ref.watch(authStateProvider).value;
   if (user == null) return Stream<List<ExpenseItem>>.value(const []);
-  final sharedKey = ref.watch(
-    tripDetailProvider(tripId).select((tripAsync) {
-      final uids =
-          tripAsync.value?.ledgerConfig.sharedPersonalUids.toList() ?? const [];
-      uids.sort();
-      return uids.join(',');
-    }),
-  );
-  final sharedUids = sharedKey.isEmpty
-      ? const <String>{}
-      : sharedKey.split(',').toSet();
   final repo = ref.watch(expenseRepositoryProvider);
-  return repo.watchExpenses(
-    tripId,
-    user.uid,
-    sharedPersonalUids: sharedUids,
-  );
+  return repo.watchExpenses(tripId, user.uid);
 });
+
+/// Selected Trip ID for the Expense Tracker (`/expense`).
+/// Automatically populated when opening Expense Tracker from a specific Trip Plan
+/// so the user lands directly on that trip's expenses & settings.
+class SelectedExpenseTripIdNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+
+  void setTripId(String? tripId) {
+    final trimmed = tripId?.trim();
+    state = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+}
+
+final selectedExpenseTripIdProvider =
+    NotifierProvider<SelectedExpenseTripIdNotifier, String?>(
+  SelectedExpenseTripIdNotifier.new,
+);
 
 /// Active 24h cached Multi-Currency FX Rates repository.
 final fxRatesRepositoryProvider = Provider<FxRatesRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return OfflineDemoFxRatesRepository();
   return LiveFxRatesRepository(ref.watch(planoraApiClientProvider));
 });
 
@@ -283,7 +244,77 @@ final pendingInviteTokenProvider =
 
 /// Active 24-hour Collaborative Invite Link repository.
 final inviteRepositoryProvider = Provider<InviteRepository>((ref) {
-  final isDemo = ref.watch(offlineDemoModeProvider);
-  if (isDemo) return OfflineDemoInviteRepository();
   return LiveInviteRepository(ref.watch(planoraApiClientProvider));
 });
+
+/// Canonical authenticated editor identity for Version History records.
+typedef VersionActor = ({
+  String uid,
+  String name,
+  String initials,
+  String? photoUrl,
+});
+
+/// Resolves the ACTUAL currently signed-in user's UID, Display Name, Initials,
+/// and Profile Photo strictly from Firebase Auth + `users/{uid}` (never defaults
+/// to the Trip Owner!).
+Future<VersionActor> resolveVersionActor(
+  dynamic ref,
+  Trip trip,
+) async {
+  final authUser =
+      ref.read(authStateProvider).value ?? ref.read(authRepositoryProvider).currentUser;
+  final uid = (authUser?.uid as String?)?.trim() ?? '';
+
+  UserProfile? profile = ref.read(userProfileProvider).value as UserProfile?;
+  if (uid.isNotEmpty && (profile == null || profile.uid != uid)) {
+    try {
+      profile = await ref.read(profileRepositoryProvider).fetchLatestProfile(uid)
+          as UserProfile?;
+    } catch (_) {
+      // Fallback cleanly to trip member record / auth display name below.
+    }
+  }
+
+  final member = uid.isNotEmpty ? trip.members[uid] : null;
+  final rawName = (profile != null &&
+          profile.uid == uid &&
+          profile.displayName.trim().isNotEmpty)
+      ? profile.displayName.trim()
+      : ((member != null && member.name.trim().isNotEmpty)
+          ? member.name.trim()
+          : ((authUser?.displayName as String?)?.trim().isNotEmpty == true
+              ? (authUser!.displayName as String).trim()
+              : 'Traveler'));
+
+  String computeInitials(String fullName) {
+    final parts = fullName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return 'TR';
+    if (parts.length == 1) {
+      final w = parts.first;
+      return w.substring(0, w.length >= 2 ? 2 : 1).toUpperCase();
+    }
+    return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
+  }
+
+  final initials = (profile != null && profile.uid == uid)
+      ? profile.initials
+      : (member?.initials.trim().isNotEmpty == true
+          ? member!.initials.trim()
+          : computeInitials(rawName));
+
+  final photoUrl = (profile != null && profile.uid == uid && profile.photoUrl != null)
+      ? profile.photoUrl
+      : member?.photoUrl;
+
+  return (
+    uid: uid,
+    name: rawName,
+    initials: initials,
+    photoUrl: photoUrl,
+  );
+}

@@ -1,7 +1,5 @@
-import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import '../../../core/network/planora_api_client.dart';
-import '../../../core/utils/map_launcher.dart';
 import '../../../core/utils/planora_image_picker.dart';
 import '../../plan_hub/domain/trip_models.dart';
 
@@ -24,6 +22,8 @@ class ReceiptScanResult {
     required this.amountMinor,
     required this.currency,
     required this.category,
+    this.subtotalMinor,
+    this.taxMinor,
     this.dateYmd,
     this.items = const [],
     this.confidence = 'medium',
@@ -33,6 +33,8 @@ class ReceiptScanResult {
 
   final String merchant;
   final int amountMinor;
+  final int? subtotalMinor;
+  final int? taxMinor;
   final String currency;
   final String category;
   final String? dateYmd;
@@ -41,15 +43,20 @@ class ReceiptScanResult {
   final String notes;
   final String? receiptUrl;
 
-  String get formattedMajorInput => (amountMinor / 100.0).toStringAsFixed(2);
+  String get formattedMajorInput =>
+      amountMinor > 0 ? (amountMinor / 100.0).toStringAsFixed(2) : '';
 
   factory ReceiptScanResult.fromMap(Map<String, dynamic> map) {
+    final rawCurrency = (map['currency'] as String?)?.trim() ?? '';
+    final rawCategory = (map['category'] as String?)?.trim() ?? '';
     return ReceiptScanResult(
-      merchant: (map['merchant'] as String?) ?? 'Receipt Expense',
+      merchant: (map['merchant'] as String?)?.trim() ?? '',
       amountMinor: (map['amountMinor'] as num?)?.toInt() ?? 0,
-      currency: (map['currency'] as String?) ?? 'USD',
-      category: (map['category'] as String?) ?? 'Other',
-      dateYmd: map['dateYmd'] as String?,
+      subtotalMinor: (map['subtotalMinor'] as num?)?.toInt(),
+      taxMinor: (map['taxMinor'] as num?)?.toInt(),
+      currency: rawCurrency,
+      category: rawCategory,
+      dateYmd: (map['dateYmd'] as String?)?.trim(),
       items: (map['items'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(ReceiptLineItem.fromMap)
@@ -57,6 +64,35 @@ class ReceiptScanResult {
       confidence: (map['confidence'] as String?) ?? 'medium',
       notes: (map['notes'] as String?) ?? '',
       receiptUrl: map['receiptUrl'] as String?,
+    );
+  }
+}
+
+class VisionChatResult {
+  const VisionChatResult({
+    required this.reply,
+    this.detectedLanguage,
+    this.isBlurryOrUnreadable = false,
+    this.suggestions = const [],
+    this.provider = 'gemini-vision',
+  });
+
+  final String reply;
+  final String? detectedLanguage;
+  final bool isBlurryOrUnreadable;
+  final List<String> suggestions;
+  final String provider;
+
+  factory VisionChatResult.fromMap(
+    Map<String, dynamic> map, {
+    String provider = 'gemini-vision',
+  }) {
+    return VisionChatResult(
+      reply: (map['reply'] as String?)?.trim() ?? '',
+      detectedLanguage: (map['detectedLanguage'] as String?)?.trim(),
+      isBlurryOrUnreadable: (map['isBlurryOrUnreadable'] as bool?) ?? false,
+      suggestions: List<String>.from(map['suggestions'] ?? const <String>[]),
+      provider: provider,
     );
   }
 }
@@ -255,6 +291,15 @@ abstract class Phase4ToolsRepository {
   Future<String?> uploadImageToCloudinary(
     PickedImageData image, {
     String folder = 'receipts',
+    void Function(double progress)? onProgress,
+  });
+
+  /// Strict image upload that throws a descriptive [ApiException] on failure
+  /// instead of returning `null`, used for Plan Cover Photos.
+  Future<String> uploadImageStrict(
+    PickedImageData image, {
+    String folder = 'covers',
+    void Function(double progress)? onProgress,
   });
 
   Future<ReceiptScanResult> scanReceipt(
@@ -267,6 +312,13 @@ abstract class Phase4ToolsRepository {
     PickedImageData image, {
     String targetLanguage = 'English',
     String? contextHint,
+  });
+
+  Future<VisionChatResult> analyzeImageChat(
+    PickedImageData image, {
+    String? prompt,
+    String? conversationContext,
+    CancelToken? cancelToken,
   });
 
   Future<ParseLinkResult> parseLink({
@@ -292,46 +344,163 @@ class LivePhase4ToolsRepository implements Phase4ToolsRepository {
   final PlanoraApiClient _api;
   final Dio _uploadDio = Dio(
     BaseOptions(
-      connectTimeout: const Duration(seconds: 10),
-      receiveTimeout: const Duration(seconds: 25),
+      connectTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 45),
+      sendTimeout: const Duration(seconds: 45),
     ),
   );
+
+  static const int _maxUploadBytes = 8 * 1024 * 1024; // 8 MB
+  static const Set<String> _allowedMimeTypes = {
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+  };
+
+  String _normalizeMimeType(PickedImageData image) {
+    final raw = image.mimeType.trim().toLowerCase();
+    if (_allowedMimeTypes.contains(raw)) {
+      return raw == 'image/jpg' ? 'image/jpeg' : raw;
+    }
+    final name = image.fileName.toLowerCase();
+    if (name.endsWith('.png')) return 'image/png';
+    if (name.endsWith('.webp')) return 'image/webp';
+    if (name.endsWith('.gif')) return 'image/gif';
+    if (name.endsWith('.heic') || name.endsWith('.heif')) return 'image/heic';
+    if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg';
+    return 'image/jpeg';
+  }
+
+  @override
+  Future<String> uploadImageStrict(
+    PickedImageData image, {
+    String folder = 'covers',
+    void Function(double progress)? onProgress,
+  }) async {
+    if (image.bytes.isEmpty) {
+      throw const ApiException(
+        code: 'EMPTY_IMAGE',
+        message: 'Selected image is empty. Please choose another photo.',
+      );
+    }
+    if (image.bytes.length > _maxUploadBytes) {
+      throw const ApiException(
+        code: 'IMAGE_TOO_LARGE',
+        message: 'Please select an image smaller than 8 MB.',
+      );
+    }
+
+    final mimeType = _normalizeMimeType(image);
+    final rawMime = image.mimeType.trim().toLowerCase();
+    if (rawMime.isNotEmpty && !rawMime.startsWith('image/')) {
+      throw const ApiException(
+        code: 'INVALID_IMAGE_FORMAT',
+        message: 'Unsupported file type. Please choose a JPG, PNG, or WebP image.',
+      );
+    }
+
+    Map<String, dynamic> signRes;
+    try {
+      signRes = await _api.postJson(
+        '/api/v1/media/sign-upload',
+        body: {'folder': folder},
+      );
+    } on ApiException catch (e) {
+      // Backwards-compatible fallback when a deployed BFF only whitelists
+      // receipts/menus/avatars prior to redeploying the `covers` folder update.
+      if (folder == 'covers' &&
+          (e.code == 'INVALID_MEDIA_REQUEST' || e.statusCode == 400)) {
+        signRes = await _api.postJson(
+          '/api/v1/media/sign-upload',
+          body: const {'folder': 'avatars'},
+        );
+      } else {
+        rethrow;
+      }
+    }
+
+    final data = signRes['data'] as Map<String, dynamic>?;
+    final uploadUrl = data?['uploadUrl'] as String?;
+    if (data == null || uploadUrl == null || uploadUrl.isEmpty) {
+      throw const ApiException(
+        code: 'SIGN_UPLOAD_FAILED',
+        message: 'Could not prepare secure image upload. Please try again.',
+        retryable: true,
+      );
+    }
+
+    final safeFileName =
+        image.fileName.trim().isEmpty ? 'cover.jpg' : image.fileName.trim();
+    final form = FormData.fromMap({
+      'file': MultipartFile.fromBytes(
+        image.bytes,
+        filename: safeFileName,
+        contentType: DioMediaType.parse(mimeType),
+      ),
+      'api_key': data['apiKey'],
+      'timestamp': data['timestamp'],
+      'folder': data['folder'],
+      'public_id': data['publicId'],
+      'signature': data['signature'],
+    });
+
+    try {
+      final uploadRes = await _uploadDio.post<Map<String, dynamic>>(
+        uploadUrl,
+        data: form,
+        onSendProgress: (sent, total) {
+          if (onProgress != null && total > 0) {
+            onProgress((sent / total).clamp(0.0, 1.0));
+          }
+        },
+      );
+      final secureUrl = uploadRes.data?['secure_url'] as String?;
+      if (secureUrl == null || secureUrl.trim().isEmpty) {
+        throw const ApiException(
+          code: 'UPLOAD_NO_URL',
+          message: 'Upload finished without an image URL. Please try again.',
+          retryable: true,
+        );
+      }
+      return secureUrl;
+    } on DioException catch (e) {
+      String? cloudErr;
+      final respData = e.response?.data;
+      if (respData is Map<String, dynamic>) {
+        final innerErr = respData['error'];
+        if (innerErr is Map<String, dynamic>) {
+          cloudErr = innerErr['message'] as String?;
+        }
+      }
+      throw ApiException(
+        code: 'CLOUDINARY_UPLOAD_FAILED',
+        message: cloudErr != null && cloudErr.isNotEmpty
+            ? 'Image upload failed: $cloudErr'
+            : 'Unable to upload image to cloud storage. Check your connection and retry.',
+        retryable: true,
+        statusCode: e.response?.statusCode,
+      );
+    }
+  }
 
   @override
   Future<String?> uploadImageToCloudinary(
     PickedImageData image, {
     String folder = 'receipts',
+    void Function(double progress)? onProgress,
   }) async {
     try {
-      final signRes = await _api.postJson(
-        '/api/v1/media/sign-upload',
-        body: {'folder': folder},
+      return await uploadImageStrict(
+        image,
+        folder: folder,
+        onProgress: onProgress,
       );
-      final data = signRes['data'] as Map<String, dynamic>?;
-      if (data == null) return null;
-
-      final uploadUrl = data['uploadUrl'] as String?;
-      if (uploadUrl == null || uploadUrl.isEmpty) return null;
-
-      final form = FormData.fromMap({
-        'file': MultipartFile.fromBytes(
-          image.bytes,
-          filename: image.fileName,
-        ),
-        'api_key': data['apiKey'],
-        'timestamp': data['timestamp'],
-        'folder': data['folder'],
-        'public_id': data['publicId'],
-        'signature': data['signature'],
-      });
-
-      final uploadRes = await _uploadDio.post<Map<String, dynamic>>(
-        uploadUrl,
-        data: form,
-      );
-      return uploadRes.data?['secure_url'] as String?;
     } catch (_) {
-      // Non-fatal: Receipt OCR still succeeds directly from base64 image payload.
+      // Non-fatal for receipt OCR which still succeeds from base64 payload.
       return null;
     }
   }
@@ -373,6 +542,110 @@ class LivePhase4ToolsRepository implements Phase4ToolsRepository {
     );
     final data = json['data'] as Map<String, dynamic>? ?? const {};
     return PhotoTranslationResult.fromMap(data);
+  }
+
+  String _inferTargetLanguageFromPrompt(String? prompt) {
+    final lower = (prompt ?? '').toLowerCase();
+    if (lower.contains('mandarin') ||
+        lower.contains('chinese') ||
+        lower.contains('中文') ||
+        lower.contains('华语')) {
+      return 'Simplified Chinese (Mandarin)';
+    }
+    if (lower.contains('malay') || lower.contains('bahasa')) return 'Malay';
+    if (lower.contains('japanese') || lower.contains('日本語')) return 'Japanese';
+    if (lower.contains('korean')) return 'Korean';
+    if (lower.contains('thai')) return 'Thai';
+    if (lower.contains('spanish')) return 'Spanish';
+    if (lower.contains('french')) return 'French';
+    if (lower.contains('german')) return 'German';
+    return 'English';
+  }
+
+  @override
+  Future<VisionChatResult> analyzeImageChat(
+    PickedImageData image, {
+    String? prompt,
+    String? conversationContext,
+    CancelToken? cancelToken,
+  }) async {
+    final normalizedMime = _normalizeMimeType(image);
+    final trimmedPrompt = prompt?.trim();
+    try {
+      final json = await _api.postJson(
+        '/api/v1/ai/vision-chat',
+        cancelToken: cancelToken,
+        body: {
+          'imageBase64': image.base64Data,
+          'mimeType': normalizedMime,
+          if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
+            'prompt': trimmedPrompt,
+          if (conversationContext != null &&
+              conversationContext.trim().isNotEmpty)
+            'conversationContext': conversationContext.trim(),
+        },
+      );
+      final data = json['data'] as Map<String, dynamic>? ?? const {};
+      final meta = json['meta'] as Map<String, dynamic>? ?? const {};
+      return VisionChatResult.fromMap(
+        data,
+        provider: (meta['provider'] as String?) ?? 'gemini-vision',
+      );
+    } on ApiException catch (e) {
+      // Backwards-compatible fallback when a deployed Render backend has not yet
+      // rolled out `/api/v1/ai/vision-chat` (returns 404 NOT_FOUND): fall back
+      // cleanly to `/api/v1/ai/translate-photo` carrying the user's instruction
+      // and requested language so image analysis/translation still succeeds.
+      if (e.statusCode == 404 || e.code == 'NOT_FOUND') {
+        final targetLanguage = _inferTargetLanguageFromPrompt(trimmedPrompt);
+        final fallbackJson = await _api.postJson(
+          '/api/v1/ai/translate-photo',
+          cancelToken: cancelToken,
+          body: {
+            'imageBase64': image.base64Data,
+            'mimeType': normalizedMime,
+            'targetLanguage': targetLanguage,
+            if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
+              'contextHint': trimmedPrompt,
+          },
+        );
+        final data = fallbackJson['data'] as Map<String, dynamic>? ?? const {};
+        final meta = fallbackJson['meta'] as Map<String, dynamic>? ?? const {};
+        final translated = PhotoTranslationResult.fromMap(data);
+        final buf = StringBuffer();
+        if (translated.summary.trim().isNotEmpty) {
+          buf.writeln(translated.summary.trim());
+        }
+        if (translated.items.isNotEmpty) {
+          if (buf.isNotEmpty) buf.writeln();
+          for (final item in translated.items) {
+            final line = item.original.trim().isNotEmpty &&
+                    item.original.trim() != item.english.trim()
+                ? '• ${item.original.trim()} → ${item.english.trim()}'
+                : '• ${item.english.trim()}';
+            final priceSuffix =
+                (item.estimatedPrice != null && item.estimatedPrice!.trim().isNotEmpty)
+                    ? ' (${item.estimatedPrice!.trim()})'
+                    : '';
+            final noteSuffix = item.note.trim().isNotEmpty ? ' — ${item.note.trim()}' : '';
+            buf.writeln('$line$priceSuffix$noteSuffix');
+          }
+        }
+        if (translated.culturalTip.trim().isNotEmpty) {
+          if (buf.isNotEmpty) buf.writeln();
+          buf.write(translated.culturalTip.trim());
+        }
+        final replyText = buf.toString().trim();
+        return VisionChatResult(
+          reply: replyText.isNotEmpty
+              ? replyText
+              : 'I analyzed the image, but no readable text could be extracted.',
+          detectedLanguage: translated.sourceLanguage,
+          provider: (meta['provider'] as String?) ?? 'gemini-vision',
+        );
+      }
+      rethrow;
+    }
   }
 
   @override
@@ -443,240 +716,5 @@ class LivePhase4ToolsRepository implements Phase4ToolsRepository {
     );
     final data = json['data'] as Map<String, dynamic>? ?? const {};
     return RouteJudgeResult.fromMap(data);
-  }
-}
-
-/// Interactive Offline Demo Mode repository for zero-network Capstone defense demos.
-class OfflineDemoPhase4ToolsRepository implements Phase4ToolsRepository {
-  @override
-  Future<String?> uploadImageToCloudinary(
-    PickedImageData image, {
-    String folder = 'receipts',
-  }) async {
-    return null;
-  }
-
-  @override
-  Future<ReceiptScanResult> scanReceipt(
-    PickedImageData image, {
-    required String defaultCurrency,
-    String? receiptUrl,
-  }) async {
-    final amountMinor = switch (defaultCurrency.toUpperCase()) {
-      'JPY' => 248000,
-      'MYR' => 6850,
-      'SGD' => 4250,
-      _ => 3400,
-    };
-    return ReceiptScanResult(
-      merchant: 'Tiong Bahru Bakery & Kopi',
-      amountMinor: amountMinor,
-      currency: defaultCurrency.toUpperCase(),
-      category: 'Food',
-      dateYmd: DateTime.now().toIso8601String().substring(0, 10),
-      items: [
-        ReceiptLineItem(name: 'Signature Kouign-Amann x2', amount: amountMinor * 0.45 / 100),
-        ReceiptLineItem(name: 'Iced Flat White x2', amount: amountMinor * 0.55 / 100),
-      ],
-      confidence: 'high',
-      notes: 'Offline Demo OCR preview — review and adjust before saving.',
-      receiptUrl: receiptUrl,
-    );
-  }
-
-  @override
-  Future<PhotoTranslationResult> translatePhoto(
-    PickedImageData image, {
-    String targetLanguage = 'English',
-    String? contextHint,
-  }) async {
-    return const PhotoTranslationResult(
-      sourceLanguage: 'Japanese',
-      summary:
-          'Evening izakaya & noodle menu featuring charcoal-grilled skewers, broth ramen, and Uji matcha desserts.',
-      items: [
-        TranslatedPhotoItem(
-          original: '鶏もも塩焼き (Tori Momo Shioyaki)',
-          english: 'Charcoal-Grilled Chicken Thigh with Sea Salt',
-          note: 'Savory, lightly salted; no pork or shellfish.',
-          estimatedPrice: '¥680',
-        ),
-        TranslatedPhotoItem(
-          original: '味玉醤油ラーメン (Ajitama Shoyu Ramen)',
-          english: 'Soy-Broth Ramen with Marinated Soft-Boiled Egg',
-          note: 'Contains soy and wheat noodles.',
-          estimatedPrice: '¥1,150',
-        ),
-        TranslatedPhotoItem(
-          original: '抹茶わらび餅 (Matcha Warabimochi)',
-          english: 'Chilled Uji Matcha Mochi with Roasted Soy Flour',
-          note: 'Light traditional Kyoto dessert; vegetarian-friendly.',
-          estimatedPrice: '¥550',
-        ),
-      ],
-      culturalTip:
-          'Many neighborhood izakayas include a small table appetizer (otoshi) for ¥300–¥500 per guest.',
-    );
-  }
-
-  @override
-  Future<ParseLinkResult> parseLink({
-    String? url,
-    String? rawText,
-    String? destinationCity,
-    String? destinationCountry,
-    double? destinationLat,
-    double? destinationLng,
-    int maxDays = 5,
-  }) async {
-    final city = (destinationCity != null && destinationCity.isNotEmpty)
-        ? destinationCity
-        : 'Singapore';
-    final baseLat = (destinationLat != null && destinationLat != 0)
-        ? destinationLat
-        : 1.3048;
-    final baseLng = (destinationLng != null && destinationLng != 0)
-        ? destinationLng
-        : 103.8318;
-
-    return ParseLinkResult(
-      sourceTitle: 'Parsed $city Travel Highlights',
-      summary:
-          'Extracted 3 high-value stops from your ${url != null && url.isNotEmpty ? 'link' : 'itinerary notes'} with verified coordinates.',
-      detectedCity: city,
-      fetchedFromUrl: url != null && url.isNotEmpty,
-      places: [
-        ParsedLinkPlace(
-          title: '$city Heritage Food Hall',
-          category: 'Dining',
-          dayIndex: 1,
-          startTime: '11:30',
-          endTime: '13:00',
-          note: 'Must-try local hawker classics highlighted in your guide.',
-          address: 'Central District, $city',
-          lat: baseLat + 0.004,
-          lng: baseLng + 0.003,
-          verifiedCoordinates: true,
-        ),
-        ParsedLinkPlace(
-          title: '$city Old Quarter Art Walk',
-          category: 'Heritage',
-          dayIndex: 1,
-          startTime: '14:00',
-          endTime: '16:00',
-          note: 'Walkable historic alleys, murals, and independent craft shops.',
-          address: 'Heritage Quarter, $city',
-          lat: baseLat + 0.008,
-          lng: baseLng + 0.006,
-          verifiedCoordinates: true,
-        ),
-        ParsedLinkPlace(
-          title: '$city Waterfront Sunset Deck',
-          category: 'Nature',
-          dayIndex: math.min(2, maxDays),
-          startTime: '17:45',
-          endTime: '19:15',
-          note: 'Golden-hour skyline overlook with breezy evening atmosphere.',
-          address: 'Waterfront Promenade, $city',
-          lat: baseLat - 0.005,
-          lng: baseLng + 0.011,
-          verifiedCoordinates: true,
-        ),
-      ],
-    );
-  }
-
-  @override
-  Future<RouteJudgeResult> judgeRoute({
-    required Trip trip,
-    required List<TripStop> stops,
-  }) async {
-    final scheduled = stops.where((s) => s.dayIndex >= 1).toList();
-    if (scheduled.isEmpty) {
-      return RouteJudgeResult(
-        score: 35,
-        verdict: 'Needs More Stops',
-        summary:
-            'Your ${trip.totalDays}-day ${trip.destination.city} trip currently has no scheduled stops yet. Add landmarks or use Ask AI to draft a balanced plan.',
-        totalStops: 0,
-        busiestDay: 1,
-        avgStopsPerDay: 0,
-        estimatedTotalKm: 0,
-        strengths: const ['Clean canvas ready for personalized neighborhood clustering.'],
-        issues: const [
-          RouteJudgeIssue(
-            dayIndex: 1,
-            severity: 'high',
-            title: 'Day 1 has no stops',
-            detail: 'No morning, lunch, or afternoon anchor stops are scheduled yet.',
-            fixSuggestion: 'Tap Ask AI or Parse Link to populate Day 1 quickly.',
-          ),
-        ],
-      );
-    }
-
-    final byDay = <int, List<TripStop>>{};
-    for (final s in scheduled) {
-      byDay.putIfAbsent(s.dayIndex, () => []).add(s);
-    }
-
-    int busiestDay = 1;
-    int busiestCount = 0;
-    double totalKm = 0;
-    for (int d = 1; d <= trip.totalDays; d++) {
-      final list = byDay[d] ?? const [];
-      if (list.length > busiestCount) {
-        busiestCount = list.length;
-        busiestDay = d;
-      }
-      final pinned = list
-          .where((s) => MapLauncher.hasValidCoordinates(s.lat, s.lng))
-          .toList();
-      for (int i = 0; i < pinned.length - 1; i++) {
-        totalKm += MapLauncher.distanceKm(
-          pinned[i].lat,
-          pinned[i].lng,
-          pinned[i + 1].lat,
-          pinned[i + 1].lng,
-        );
-      }
-    }
-
-    final avg = double.parse((scheduled.length / trip.totalDays).toStringAsFixed(1));
-    final estKm = double.parse(totalKm.toStringAsFixed(1));
-    final overloaded = busiestCount >= 6;
-
-    return RouteJudgeResult(
-      score: overloaded ? 74 : 88,
-      verdict: overloaded ? 'Slightly Packed' : 'Well-Balanced Route',
-      summary:
-          'Your ${trip.totalDays}-day ${trip.destination.city} plan averages $avg stops/day across ~$estKm km with practical neighborhood sequencing.',
-      totalStops: scheduled.length,
-      busiestDay: busiestDay,
-      avgStopsPerDay: avg,
-      estimatedTotalKm: estKm,
-      strengths: [
-        'Stops in ${trip.destination.city} are grouped logically to minimize transit backtracking.',
-        'Morning start times allow relaxed pacing without exhausting 6 AM departures.',
-      ],
-      issues: [
-        if (overloaded)
-          RouteJudgeIssue(
-            dayIndex: busiestDay,
-            severity: 'medium',
-            title: 'Day $busiestDay has $busiestCount stops',
-            detail: 'Packing 6+ stops leaves minimal buffer for queues or unhurried meals.',
-            fixSuggestion: 'Shift 1–2 lower-priority stops from Day $busiestDay to a lighter day.',
-          )
-        else
-          RouteJudgeIssue(
-            dayIndex: busiestDay,
-            severity: 'low',
-            title: 'Consider a mid-afternoon cafe buffer',
-            detail: 'Day $busiestDay transitions smoothly, but a 45-minute rest break helps sustain evening energy.',
-            fixSuggestion: 'Add a nearby specialty cafe or shady park stop around 15:00.',
-          ),
-      ],
-    );
   }
 }

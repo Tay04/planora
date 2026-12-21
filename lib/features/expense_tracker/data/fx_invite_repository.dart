@@ -17,14 +17,31 @@ class FxRatesBundle {
   final String fetchedAt;
   final bool cached;
 
-  /// Returns multiplier converting 1 unit of `fromCurrency` into 1 unit of `base`.
-  double rateToBase(String fromCurrency) {
+  bool get isFallbackIdentity => provider == 'identity-fallback';
+
+  /// True if a real or cached exchange rate is available to convert [fromCurrency]
+  /// into [base] (never fabricates a 1:1 rate for different currencies).
+  bool hasValidRateFor(String fromCurrency) {
+    final from = fromCurrency.toUpperCase();
+    if (from == base.toUpperCase()) return true;
+    if (isFallbackIdentity) return false;
+    final baseToFrom = rates[from];
+    return baseToFrom != null && baseToFrom > 0;
+  }
+
+  /// Returns multiplier converting 1 unit of `fromCurrency` into 1 unit of `base`,
+  /// or `null` if no valid/cached FX rate exists for different currencies.
+  double? strictRateToBase(String fromCurrency) {
     final from = fromCurrency.toUpperCase();
     if (from == base.toUpperCase()) return 1.0;
+    if (isFallbackIdentity) return null;
     final baseToFrom = rates[from];
-    if (baseToFrom == null || baseToFrom <= 0) return 1.0;
+    if (baseToFrom == null || baseToFrom <= 0) return null;
     return 1.0 / baseToFrom;
   }
+
+  /// Returns multiplier converting 1 unit of `fromCurrency` into 1 unit of `base`.
+  double rateToBase(String fromCurrency) => strictRateToBase(fromCurrency) ?? 1.0;
 }
 
 class InviteLinkResult {
@@ -34,13 +51,45 @@ class InviteLinkResult {
     required this.expiresAt,
     required this.maxUses,
     required this.invitePath,
+    this.createdAt,
+    this.reused = false,
   });
 
   final String token;
   final String tripId;
+  final String? createdAt;
   final String expiresAt;
   final int maxUses;
   final String invitePath;
+  final bool reused;
+
+  DateTime? get expiresAtDate => DateTime.tryParse(expiresAt);
+
+  bool get isExpired {
+    final exp = expiresAtDate;
+    if (exp == null) return false;
+    return !DateTime.now().toUtc().isBefore(exp.toUtc());
+  }
+
+  /// Human-readable remaining validity tag (e.g. "ACTIVE · EXPIRES IN 23H 45M").
+  String get remainingValidityBadge {
+    final exp = expiresAtDate;
+    if (exp == null) return 'ACTIVE · EXPIRES IN 24 HOURS';
+    final remaining = exp.toUtc().difference(DateTime.now().toUtc());
+    if (remaining <= Duration.zero) return 'EXPIRED';
+    final totalMinutes = remaining.inMinutes;
+    if (totalMinutes >= 23 * 60 + 55) return 'ACTIVE · EXPIRES IN 24 HOURS';
+    final hours = remaining.inHours;
+    final mins = remaining.inMinutes % 60;
+    if (hours > 0 && mins > 0) {
+      return 'ACTIVE · EXPIRES IN ${hours}H ${mins}M';
+    }
+    if (hours > 0) {
+      return 'ACTIVE · EXPIRES IN ${hours}H';
+    }
+    final safeMins = mins < 1 ? 1 : mins;
+    return 'ACTIVE · EXPIRES IN ${safeMins}M';
+  }
 }
 
 class AcceptInviteResult {
@@ -49,10 +98,14 @@ class AcceptInviteResult {
     required this.alreadyMember,
     required this.tripId,
     required this.tripTitle,
+    this.isOwner = false,
+    this.role = 'editor',
   });
 
   final bool joined;
   final bool alreadyMember;
+  final bool isOwner;
+  final String role;
   final String tripId;
   final String tripTitle;
 }
@@ -146,51 +199,41 @@ class LiveFxRatesRepository implements FxRatesRepository {
   }
 }
 
-/// Deterministic offline FX rates used strictly in Offline Demo Mode.
-class OfflineDemoFxRatesRepository implements FxRatesRepository {
-  static const Map<String, double> _usdBase = {
-    'USD': 1.0,
-    'SGD': 1.34,
-    'MYR': 4.45,
-    'JPY': 152.0,
-    'KRW': 1380.0,
-    'THB': 34.5,
-    'EUR': 0.92,
-    'GBP': 0.79,
-    'AUD': 1.53,
-    'TWD': 32.1,
-    'VND': 25400.0,
-    'IDR': 15850.0,
-  };
-
-  @override
-  Future<FxRatesBundle> getRates(String baseCurrency) async {
-    final base = baseCurrency.toUpperCase();
-    final usdToBase = _usdBase[base] ?? 1.0;
-    final rebased = <String, double>{};
-    _usdBase.forEach((code, usdRate) {
-      rebased[code] = usdRate / usdToBase;
-    });
-    rebased[base] = 1.0;
-    return FxRatesBundle(
-      base: base,
-      rates: rebased,
-      provider: 'offline-demo-fx',
-      fetchedAt: DateTime.now().toIso8601String(),
-      cached: true,
-    );
-  }
-}
-
 abstract class InviteRepository {
+  Future<InviteLinkResult?> getActiveInvite(String tripId);
   Future<InviteLinkResult> createInvite(String tripId);
   Future<AcceptInviteResult> acceptInvite(String token);
+  Future<void> revokeTripInvites(String tripId);
 }
 
 class LiveInviteRepository implements InviteRepository {
   LiveInviteRepository(this._api);
 
   final PlanoraApiClient _api;
+
+  InviteLinkResult _parseInvite(Map<String, dynamic> data, String fallbackTripId) {
+    return InviteLinkResult(
+      token: (data['token'] as String?) ?? '',
+      tripId: (data['tripId'] as String?) ?? fallbackTripId,
+      createdAt: data['createdAt'] as String?,
+      expiresAt: (data['expiresAt'] as String?) ?? '',
+      maxUses: (data['maxUses'] as num?)?.toInt() ?? 10,
+      invitePath: (data['invitePath'] as String?) ?? '',
+      reused: (data['reused'] as bool?) ?? false,
+    );
+  }
+
+  @override
+  Future<InviteLinkResult?> getActiveInvite(String tripId) async {
+    final json = await _api.getJson(
+      '/api/v1/invites/trip/${Uri.encodeComponent(tripId)}',
+    );
+    final rawData = json['data'];
+    if (rawData is! Map<String, dynamic>) return null;
+    final parsed = _parseInvite(rawData, tripId);
+    if (parsed.token.isEmpty || parsed.isExpired) return null;
+    return parsed;
+  }
 
   @override
   Future<InviteLinkResult> createInvite(String tripId) async {
@@ -199,13 +242,7 @@ class LiveInviteRepository implements InviteRepository {
       body: {'tripId': tripId},
     );
     final data = json['data'] as Map<String, dynamic>? ?? const {};
-    return InviteLinkResult(
-      token: (data['token'] as String?) ?? '',
-      tripId: (data['tripId'] as String?) ?? tripId,
-      expiresAt: (data['expiresAt'] as String?) ?? '',
-      maxUses: (data['maxUses'] as num?)?.toInt() ?? 10,
-      invitePath: (data['invitePath'] as String?) ?? '',
-    );
+    return _parseInvite(data, tripId);
   }
 
   @override
@@ -218,34 +255,17 @@ class LiveInviteRepository implements InviteRepository {
     return AcceptInviteResult(
       joined: (data['joined'] as bool?) ?? false,
       alreadyMember: (data['alreadyMember'] as bool?) ?? false,
+      isOwner: (data['isOwner'] as bool?) ?? false,
+      role: (data['role'] as String?) ?? 'editor',
       tripId: (data['tripId'] as String?) ?? '',
       tripTitle: (data['tripTitle'] as String?) ?? 'Collaborative Trip',
     );
   }
-}
-
-class OfflineDemoInviteRepository implements InviteRepository {
-  @override
-  Future<InviteLinkResult> createInvite(String tripId) async {
-    final expiresAt =
-        DateTime.now().add(const Duration(hours: 24)).toIso8601String();
-    final token = 'demo-invite-$tripId';
-    return InviteLinkResult(
-      token: token,
-      tripId: tripId,
-      expiresAt: expiresAt,
-      maxUses: 10,
-      invitePath: '/invite/$token',
-    );
-  }
 
   @override
-  Future<AcceptInviteResult> acceptInvite(String token) async {
-    return const AcceptInviteResult(
-      joined: true,
-      alreadyMember: true,
-      tripId: 'trip-sg-2026',
-      tripTitle: 'Singapore Culinary & Heritage Walk',
+  Future<void> revokeTripInvites(String tripId) async {
+    await _api.deleteJson(
+      '/api/v1/invites/trip/${Uri.encodeComponent(tripId)}',
     );
   }
 }

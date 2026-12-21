@@ -1,13 +1,13 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../../../../app/app_providers.dart';
+import '../../../../core/theme/planora_assets.dart';
 import '../../../../core/theme/planora_colors.dart';
 import '../../../../core/theme/planora_tokens.dart';
 import '../../../../core/theme/planora_typography.dart';
-import '../../../../core/utils/map_launcher.dart';
 import '../../../../core/widgets/planora_card.dart';
 import '../../../../core/widgets/planora_status_tag.dart';
 import '../../../plan_hub/domain/trip_models.dart';
@@ -15,7 +15,7 @@ import '../../data/geo_weather_repository.dart';
 
 /// Interactive cross-platform `flutter_map` widget (Android, iOS, Flutter Web)
 /// displaying Geoapify/OSM map tiles, numbered terracotta stop pins, live route
-/// polylines, travel mode selector, and native Google/Apple Maps deep-linking.
+/// polylines, and map recenter control.
 class PlanoraRouteMap extends ConsumerStatefulWidget {
   const PlanoraRouteMap({
     super.key,
@@ -24,6 +24,9 @@ class PlanoraRouteMap extends ConsumerStatefulWidget {
     this.height,
     this.selectedStopId,
     this.onStopSelected,
+    this.fullScreen = false,
+    this.floatingControlsBottom = 16,
+    this.showFloatingControls = true,
   });
 
   final Trip trip;
@@ -31,6 +34,9 @@ class PlanoraRouteMap extends ConsumerStatefulWidget {
   final double? height;
   final String? selectedStopId;
   final ValueChanged<TripStop>? onStopSelected;
+  final bool fullScreen;
+  final double floatingControlsBottom;
+  final bool showFloatingControls;
 
   @override
   ConsumerState<PlanoraRouteMap> createState() => _PlanoraRouteMapState();
@@ -71,16 +77,37 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
   }
 
   @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant PlanoraRouteMap oldWidget) {
     super.didUpdateWidget(oldWidget);
     final oldIds = oldWidget.stops
-        .map((s) => '${s.id}:${s.lat}:${s.lng}:${s.orderRank}')
+        .map((s) => '${s.id}:${s.lat}:${s.lng}:${s.orderRank}:${s.transitToNext?.mode ?? ""}')
         .join('|');
     final newIds = widget.stops
-        .map((s) => '${s.id}:${s.lat}:${s.lng}:${s.orderRank}')
+        .map((s) => '${s.id}:${s.lat}:${s.lng}:${s.orderRank}:${s.transitToNext?.mode ?? ""}')
         .join('|');
     if (oldIds != newIds) {
+      _focusedStop = null;
       _loadDirections();
+      if (widget.fullScreen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.detached) {
+            return;
+          }
+          try {
+            _recenterMap();
+          } catch (_) {
+            // MapController may not be attached yet during route transitions.
+          }
+        });
+      }
     }
   }
 
@@ -98,10 +125,68 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
 
     if (mounted) setState(() => _loadingRoute = true);
     final repo = ref.read(geoWeatherRepositoryProvider);
-    final result = await repo.getDirections(
-      waypoints: valid.map((s) => LatLng(s.lat, s.lng)).toList(),
-      mode: _mode,
-    );
+
+    // Check if stops specify per-leg transport modes (Walk / Drive).
+    final perLegModes = <String>[];
+    for (int i = 0; i < valid.length - 1; i++) {
+      final saved = valid[i].transitToNext?.mode;
+      perLegModes.add(saved == 'drive' ? 'drive' : 'walk');
+    }
+    final hasMixedPerLegModes = perLegModes.toSet().length > 1;
+    final hasSingleSavedDrive = perLegModes.isNotEmpty &&
+        perLegModes.every((m) => m == 'drive');
+
+    RouteDirections? result;
+    if (hasMixedPerLegModes) {
+      final legFutures = <Future<RouteDirections?>>[];
+      for (int i = 0; i < valid.length - 1; i++) {
+        legFutures.add(
+          repo.getDirections(
+            waypoints: [
+              LatLng(valid[i].lat, valid[i].lng),
+              LatLng(valid[i + 1].lat, valid[i + 1].lng),
+            ],
+            mode: perLegModes[i],
+          ),
+        );
+      }
+      final legs = await Future.wait(legFutures);
+      final combinedPolyline = <LatLng>[];
+      int totalDist = 0;
+      int totalDur = 0;
+      for (int i = 0; i < legs.length; i++) {
+        final leg = legs[i];
+        if (leg != null) {
+          totalDist += leg.totalDistanceM;
+          totalDur += leg.totalDurationMin;
+          if (combinedPolyline.isNotEmpty && leg.polyline.isNotEmpty) {
+            combinedPolyline.addAll(leg.polyline.skip(1));
+          } else {
+            combinedPolyline.addAll(leg.polyline);
+          }
+        } else {
+          combinedPolyline.add(LatLng(valid[i].lat, valid[i].lng));
+          combinedPolyline.add(LatLng(valid[i + 1].lat, valid[i + 1].lng));
+        }
+      }
+      result = RouteDirections(
+        mode: 'mixed',
+        totalDistanceM: totalDist,
+        totalDurationMin: totalDur,
+        polyline: combinedPolyline,
+        provider: 'geoapify-mixed',
+        fallbackUsed: legs.any((l) => l?.fallbackUsed == true),
+      );
+    } else {
+      final effectiveMode = hasSingleSavedDrive ? 'drive' : _mode;
+      if (hasSingleSavedDrive && mounted) {
+        _mode = 'drive';
+      }
+      result = await repo.getDirections(
+        waypoints: valid.map((s) => LatLng(s.lat, s.lng)).toList(),
+        mode: effectiveMode,
+      );
+    }
     if (!mounted) return;
     setState(() {
       _directions = result;
@@ -149,6 +234,118 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
     final polylinePoints = _directions?.polyline ??
         validStops.map((s) => LatLng(s.lat, s.lng)).toList();
 
+    if (widget.fullScreen) {
+      return Stack(
+        children: [
+          Positioned.fill(
+            child: FlutterMap(
+              mapController: _mapController,
+              options: MapOptions(
+                initialCenter: _initialCenter,
+                initialZoom: validStops.length > 1 ? 13.5 : 13.0,
+                minZoom: 3,
+                maxZoom: 18,
+                backgroundColor: PlanoraColors.surfaceSecondary,
+              ),
+              children: [
+                if (!_isWidgetTest)
+                  TileLayer(
+                    urlTemplate: _tileUrlTemplate,
+                    userAgentPackageName: 'com.planora.app',
+                    evictErrorTileStrategy: EvictErrorTileStrategy.notVisible,
+                  ),
+                if (polylinePoints.length >= 2)
+                  PolylineLayer(
+                    polylines: [
+                      Polyline(
+                        points: polylinePoints,
+                        strokeWidth: 4,
+                        color: PlanoraColors.accent,
+                        borderStrokeWidth: 1.5,
+                        borderColor: Colors.white,
+                      ),
+                    ],
+                  ),
+                MarkerLayer(
+                  markers: validStops.asMap().entries.map((entry) {
+                    final idx = entry.key + 1;
+                    final stop = entry.value;
+                    final isSelected =
+                        stop.id == (_focusedStop?.id ?? widget.selectedStopId);
+                    return Marker(
+                      point: LatLng(stop.lat, stop.lng),
+                      width: isSelected ? 40 : 34,
+                      height: isSelected ? 40 : 34,
+                      alignment: Alignment.center,
+                      child: GestureDetector(
+                        key: ValueKey('map-pin-${stop.id}'),
+                        onTap: () {
+                          setState(() => _focusedStop = stop);
+                          widget.onStopSelected?.call(stop);
+                        },
+                        child: AnimatedContainer(
+                          duration: PlanoraDurations.fast,
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? PlanoraColors.inkPrimary
+                                : PlanoraColors.accent,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: Colors.white,
+                              width: isSelected ? 3 : 2.2,
+                            ),
+                            boxShadow: PlanoraShadows.card,
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            '$idx',
+                            style: PlanoraTypography.monoTag.copyWith(
+                              color: Colors.white,
+                              fontSize: isSelected ? 13 : 11.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+
+          // Floating Location Recenter Button (Walk/Drive & summary pill removed)
+          if (widget.showFloatingControls)
+            Positioned(
+              right: 12,
+              bottom: widget.floatingControlsBottom,
+              child: Material(
+                color: PlanoraColors.surface.withValues(alpha: 0.96),
+                shape: const CircleBorder(),
+                elevation: 2,
+                child: InkWell(
+                  key: const ValueKey('route-map-recenter-btn'),
+                  customBorder: const CircleBorder(),
+                  onTap: _recenterMap,
+                  child: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: PlanoraColors.borderStrong),
+                    ),
+                    child: const Icon(
+                      LucideIcons.locateFixed,
+                      size: 17,
+                      color: PlanoraColors.inkPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
     final mapWidget = ClipRRect(
       borderRadius: PlanoraRadii.mdBorder,
       child: Stack(
@@ -187,33 +384,58 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
                   final stop = entry.value;
                   final isSelected =
                       stop.id == (_focusedStop?.id ?? widget.selectedStopId);
+                  final markerAsset = PlanoraAssets.mapMarkerAsset(
+                    index: entry.key,
+                    total: validStops.length,
+                    category: stop.category,
+                  );
                   return Marker(
                     point: LatLng(stop.lat, stop.lng),
-                    width: isSelected ? 40 : 34,
-                    height: isSelected ? 40 : 34,
+                    width: isSelected ? 46 : 40,
+                    height: isSelected ? 46 : 40,
+                    alignment: Alignment.topCenter,
                     child: GestureDetector(
                       onTap: () {
                         setState(() => _focusedStop = stop);
                         widget.onStopSelected?.call(stop);
                       },
-                      child: AnimatedContainer(
-                        duration: PlanoraDurations.fast,
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? PlanoraColors.ctaDark
-                              : PlanoraColors.accent,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: Colors.white, width: 2.5),
-                          boxShadow: PlanoraShadows.card,
-                        ),
+                      child: Stack(
                         alignment: Alignment.center,
-                        child: Text(
-                          '$idx',
-                          style: PlanoraTypography.monoTag.copyWith(
-                            color: Colors.white,
-                            fontSize: 11,
+                        clipBehavior: Clip.none,
+                        children: [
+                          Image.asset(
+                            markerAsset,
+                            width: isSelected ? 44 : 38,
+                            height: isSelected ? 44 : 38,
+                            fit: BoxFit.contain,
                           ),
-                        ),
+                          Positioned(
+                            top: -2,
+                            right: -2,
+                            child: Container(
+                              width: 18,
+                              height: 18,
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? PlanoraColors.inkPrimary
+                                    : PlanoraColors.accent,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1.5,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                '$idx',
+                                style: PlanoraTypography.monoTag.copyWith(
+                                  color: Colors.white,
+                                  fontSize: 9.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   );
@@ -222,54 +444,30 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
             ],
           ),
 
-          // Top-right Recenter & Route Telemetry Pill
+          // Top-right Recenter button
           Positioned(
             top: 10,
             right: 10,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_directions != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: PlanoraColors.surface.withValues(alpha: 0.94),
-                      borderRadius: PlanoraRadii.smBorder,
-                      border: Border.all(color: PlanoraColors.borderStrong),
-                    ),
-                    child: Text(
-                      _directions!.formattedSummary,
-                      style: PlanoraTypography.monoTag.copyWith(
-                        color: PlanoraColors.inkPrimary,
-                      ),
-                    ),
-                  ),
-                const SizedBox(width: 6),
-                Material(
-                  color: PlanoraColors.surface.withValues(alpha: 0.94),
-                  borderRadius: PlanoraRadii.smBorder,
-                  child: InkWell(
+            child: Material(
+              color: PlanoraColors.surface.withValues(alpha: 0.94),
+              borderRadius: PlanoraRadii.smBorder,
+              child: InkWell(
+                borderRadius: PlanoraRadii.smBorder,
+                onTap: _recenterMap,
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
                     borderRadius: PlanoraRadii.smBorder,
-                    onTap: _recenterMap,
-                    child: Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        borderRadius: PlanoraRadii.smBorder,
-                        border: Border.all(color: PlanoraColors.borderStrong),
-                      ),
-                      child: const Icon(
-                        LucideIcons.locateFixed,
-                        size: 16,
-                        color: PlanoraColors.inkPrimary,
-                      ),
-                    ),
+                    border: Border.all(color: PlanoraColors.borderStrong),
+                  ),
+                  child: const Icon(
+                    LucideIcons.locateFixed,
+                    size: 16,
+                    color: PlanoraColors.inkPrimary,
                   ),
                 ),
-              ],
+              ),
             ),
           ),
 
@@ -304,10 +502,11 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
         children: [
           Row(
             children: [
-              const Icon(
-                LucideIcons.map,
-                size: 17,
-                color: PlanoraColors.accentInk,
+              Image.asset(
+                PlanoraAssets.icRoute,
+                width: 22,
+                height: 22,
+                fit: BoxFit.contain,
               ),
               const SizedBox(width: 8),
               Expanded(
@@ -329,109 +528,6 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
                 PlanoraStatusTag(
                   label: '${validStops.length} PINS',
                   tone: PlanoraTagTone.sage,
-                ),
-            ],
-          ),
-          const SizedBox(height: 10),
-
-          // Travel mode selector + Native Maps Deep-Link
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              _ModePill(
-                label: 'Walk',
-                icon: LucideIcons.footprints,
-                selected: _mode == 'walk',
-                onTap: () {
-                  setState(() => _mode = 'walk');
-                  _loadDirections();
-                },
-              ),
-              _ModePill(
-                label: 'Transit',
-                icon: LucideIcons.trainFront,
-                selected: _mode == 'transit',
-                onTap: () {
-                  setState(() => _mode = 'transit');
-                  _loadDirections();
-                },
-              ),
-              _ModePill(
-                label: 'Drive',
-                icon: LucideIcons.car,
-                selected: _mode == 'drive',
-                onTap: () {
-                  setState(() => _mode = 'drive');
-                  _loadDirections();
-                },
-              ),
-              if (activeStop != null)
-                InkWell(
-                  key: const ValueKey('route-map-open-maps-btn'),
-                  borderRadius: PlanoraRadii.smBorder,
-                  onTap: () async {
-                    final navMode = switch (_mode) {
-                      'drive' => 'driving',
-                      'transit' => 'transit',
-                      _ => 'walking',
-                    };
-                    final useCoords =
-                        MapLauncher.areCoordinatesConsistentWithDestination(
-                      stopLat: activeStop.lat,
-                      stopLng: activeStop.lng,
-                      destLat: widget.trip.destination.lat,
-                      destLng: widget.trip.destination.lng,
-                    );
-                    final result = await MapLauncher.openDirections(
-                      lat: useCoords ? activeStop.lat : 0,
-                      lng: useCoords ? activeStop.lng : 0,
-                      label: activeStop.title,
-                      address: activeStop.address,
-                      city: widget.trip.destination.city,
-                      country: widget.trip.destination.country,
-                      travelMode: navMode,
-                    );
-                    if (!result.success && context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            result.errorMessage ??
-                                'Unable to open maps navigation for "${activeStop.title}".',
-                          ),
-                        ),
-                      );
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: PlanoraColors.ctaDark,
-                      borderRadius: PlanoraRadii.smBorder,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          LucideIcons.navigation,
-                          size: 12,
-                          color: Colors.white,
-                        ),
-                        const SizedBox(width: 5),
-                        Text(
-                          'Open in Maps',
-                          style: PlanoraTypography.labelLarge.copyWith(
-                            fontSize: 11.5,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
                 ),
             ],
           ),
@@ -492,62 +588,6 @@ class _PlanoraRouteMapState extends ConsumerState<PlanoraRouteMap> {
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _ModePill extends StatelessWidget {
-  const _ModePill({
-    required this.label,
-    required this.icon,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: PlanoraRadii.smBorder,
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: selected
-              ? PlanoraColors.accentSoft
-              : PlanoraColors.surfaceSecondary,
-          borderRadius: PlanoraRadii.smBorder,
-          border: Border.all(
-            color: selected ? PlanoraColors.accent : PlanoraColors.border,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: 12,
-              color: selected
-                  ? PlanoraColors.accentInk
-                  : PlanoraColors.inkSecondary,
-            ),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: PlanoraTypography.labelLarge.copyWith(
-                fontSize: 11.5,
-                color: selected
-                    ? PlanoraColors.accentInk
-                    : PlanoraColors.inkSecondary,
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

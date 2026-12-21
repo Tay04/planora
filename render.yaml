@@ -14,8 +14,6 @@ services:
         value: production
       - key: PORT
         value: "10000"
-      - key: AI_MOCK_MODE
-        value: "false"
       - key: CORS_ORIGIN
         value: https://planora-456d0.web.app,https://planora-456d0.firebaseapp.com
       - key: FIREBASE_PROJECT_ID
@@ -37,4 +35,6 @@ services:
       - key: CLOUDINARY_API_KEY
         sync: false
       - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: DEEPSEEK_API_KEY
         sync: false

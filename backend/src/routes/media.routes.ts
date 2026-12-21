@@ -5,7 +5,7 @@ import type { AuthenticatedRequest } from '../middleware/verifyFirebaseToken.js'
 import type { CloudinaryMediaService } from '../services/media/cloudinaryService.js';
 
 const signUploadRequestSchema = z.object({
-  folder: z.enum(['receipts', 'menus', 'avatars']).default('receipts'),
+  folder: z.enum(['receipts', 'menus', 'avatars', 'covers']).default('receipts'),
 });
 
 /**

@@ -11,11 +11,43 @@ const createInviteBodySchema = z.object({
 
 /**
  * Phase 3 Collaborative 24-Hour Invite Link routes:
- * - POST /api/v1/invites
- * - POST /api/v1/invites/:token/accept
+ * - GET  /api/v1/invites/trip/:tripId  (fetches existing valid 24h invite if any)
+ * - POST /api/v1/invites               (reuses active 24h invite or creates a new one if expired/missing)
+ * - POST /api/v1/invites/:token/accept (validates 24h expiry & joins trip atomically)
  */
 export function createInviteRouter(inviteService: InviteService) {
   const router = Router();
+
+  router.get('/invites/trip/:tripId', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const tripId = String(req.params.tripId ?? '').trim();
+      if (!tripId || tripId.length > 128) {
+        throw new AppError(400, 'INVALID_INVITE_REQUEST', 'tripId is required.');
+      }
+
+      const uid = req.user?.uid;
+      if (!uid) {
+        throw new AppError(401, 'AUTH_REQUIRED', 'Authentication required.');
+      }
+
+      const active = await inviteService.getActiveInvite({
+        tripId,
+        requesterUid: uid,
+      });
+
+      res.status(200).json({
+        ok: true,
+        data: active,
+        meta: {
+          provider: 'firestore-invites',
+          cached: active !== null,
+          isMock: false,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.post('/invites', async (req: AuthenticatedRequest, res, next) => {
     try {
@@ -33,18 +65,18 @@ export function createInviteRouter(inviteService: InviteService) {
         throw new AppError(401, 'AUTH_REQUIRED', 'Authentication required.');
       }
 
-      const created = await inviteService.createInvite({
+      const result = await inviteService.createInvite({
         tripId: parsed.data.tripId,
         requesterUid: uid,
         maxUses: parsed.data.maxUses,
       });
 
-      res.status(201).json({
+      res.status(result.reused ? 200 : 201).json({
         ok: true,
-        data: created,
+        data: result,
         meta: {
           provider: 'firestore-invites',
-          cached: false,
+          cached: result.reused,
           isMock: false,
         },
       });
@@ -71,6 +103,37 @@ export function createInviteRouter(inviteService: InviteService) {
       res.status(200).json({
         ok: true,
         data: accepted,
+        meta: {
+          provider: 'firestore-invites',
+          cached: false,
+          isMock: false,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/invites/trip/:tripId', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const tripId = String(req.params.tripId ?? '').trim();
+      if (!tripId || tripId.length > 128) {
+        throw new AppError(400, 'INVALID_INVITE_REQUEST', 'tripId is required.');
+      }
+
+      const uid = req.user?.uid;
+      if (!uid) {
+        throw new AppError(401, 'AUTH_REQUIRED', 'Authentication required.');
+      }
+
+      const result = await inviteService.revokeTripInvites({
+        tripId,
+        requesterUid: uid,
+      });
+
+      res.status(200).json({
+        ok: true,
+        data: result,
         meta: {
           provider: 'firestore-invites',
           cached: false,
