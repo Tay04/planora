@@ -1673,6 +1673,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     final activeConv = _resolveActiveConversation(conversations);
     final pad = context.horizontalPadding;
     final reduceMotion = MediaQuery.of(context).disableAnimations;
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     final chatWorkspace = Column(
       children: [
@@ -2047,161 +2048,234 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
             ),
           ),
 
-        // Bottom Message Input Composer (+ Attachment, Optional Image Thumbnail, Input, Send)
+        // Bottom Message Input Composer (Multi-line card with internal bottom-right + and Send)
         Container(
           decoration: const BoxDecoration(
-            color: PlanoraColors.surface,
+            color: PlanoraColors.canvas,
             border: Border(top: BorderSide(color: PlanoraColors.border)),
           ),
-          padding: EdgeInsets.fromLTRB(pad, 10, pad, 12),
+          padding: EdgeInsets.fromLTRB(pad, 8, pad, isKeyboardOpen ? 8 : 10),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (_attachedImage != null) ...[
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          ClipRRect(
-                            borderRadius: PlanoraRadii.mdBorder,
-                            child: Container(
-                              key: const ValueKey('ask-ai-attachment-preview'),
-                              width: 74,
-                              height: 74,
-                              decoration: BoxDecoration(
-                                color: PlanoraColors.surfaceSecondary,
+              child: AnimatedBuilder(
+                animation: _inputFocusNode,
+                builder: (context, child) {
+                  final isFocused = _inputFocusNode.hasFocus;
+                  return AnimatedContainer(
+                    key: const ValueKey('ask-ai-composer-card'),
+                    duration: reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 160),
+                    curve: Curves.easeOutCubic,
+                    decoration: BoxDecoration(
+                      color: PlanoraColors.surface,
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(
+                        color: isFocused
+                            ? PlanoraColors.accent
+                            : PlanoraColors.borderStrong,
+                        width: isFocused ? 1.5 : 1.0,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: isFocused
+                              ? const Color(0x18286EA8)
+                              : const Color(0x0D1B2B3A),
+                          blurRadius: isFocused ? 14 : 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: child,
+                  );
+                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_attachedImage != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 2),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              ClipRRect(
                                 borderRadius: PlanoraRadii.mdBorder,
-                                border: Border.all(
-                                  color: PlanoraColors.borderStrong,
+                                child: Container(
+                                  key: const ValueKey(
+                                    'ask-ai-attachment-preview',
+                                  ),
+                                  width: 68,
+                                  height: 68,
+                                  decoration: BoxDecoration(
+                                    color: PlanoraColors.surfaceSecondary,
+                                    borderRadius: PlanoraRadii.mdBorder,
+                                    border: Border.all(
+                                      color: PlanoraColors.borderStrong,
+                                    ),
+                                  ),
+                                  child: Image.memory(
+                                    _attachedImage!.bytes,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, _, _) => const Icon(
+                                      LucideIcons.image,
+                                      color: PlanoraColors.inkMuted,
+                                    ),
+                                  ),
                                 ),
                               ),
-                              child: Image.memory(
-                                _attachedImage!.bytes,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) => const Icon(
-                                  LucideIcons.image,
-                                  color: PlanoraColors.inkMuted,
+                              Positioned(
+                                top: -6,
+                                right: -6,
+                                child: Material(
+                                  color: PlanoraColors.ctaDark,
+                                  shape: const CircleBorder(),
+                                  child: InkWell(
+                                    key: const ValueKey(
+                                      'ask-ai-remove-attachment-btn',
+                                    ),
+                                    customBorder: const CircleBorder(),
+                                    onTap: _isSending
+                                        ? null
+                                        : () => setState(
+                                            () => _attachedImage = null,
+                                          ),
+                                    child: const Padding(
+                                      padding: EdgeInsets.all(4),
+                                      child: Icon(
+                                        LucideIcons.x,
+                                        size: 13,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
+                            ],
                           ),
-                          Positioned(
-                            top: -6,
-                            right: -6,
+                        ),
+                      ),
+                    TextField(
+                      key: const ValueKey('ask-ai-message-input'),
+                      controller: _inputCtrl,
+                      focusNode: _inputFocusNode,
+                      keyboardType: TextInputType.multiline,
+                      textInputAction: TextInputAction.newline,
+                      minLines: 1,
+                      maxLines: 5,
+                      scrollPhysics: const ClampingScrollPhysics(),
+                      style: PlanoraTypography.bodyMedium.copyWith(
+                        color: PlanoraColors.inkPrimary,
+                        height: 1.4,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: _attachedImage != null
+                            ? 'Ask about this photo (optional)'
+                            : 'Message',
+                        hintStyle: PlanoraTypography.bodySmall.copyWith(
+                          color: PlanoraColors.inkMuted,
+                          fontSize: 14.5,
+                          height: 1.4,
+                        ),
+                        isDense: true,
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        contentPadding: const EdgeInsets.fromLTRB(
+                          16,
+                          12,
+                          16,
+                          6,
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 10),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          Tooltip(
+                            message: 'Attach photo',
                             child: Material(
-                              color: PlanoraColors.ctaDark,
-                              shape: const CircleBorder(),
+                              color: PlanoraColors.surfaceSecondary,
+                              shape: const CircleBorder(
+                                side: BorderSide(color: PlanoraColors.border),
+                              ),
                               child: InkWell(
-                                key: const ValueKey(
-                                  'ask-ai-remove-attachment-btn',
-                                ),
+                                key: const ValueKey('ask-ai-attach-btn'),
                                 customBorder: const CircleBorder(),
-                                onTap: _isSending
-                                    ? null
-                                    : () => setState(() => _attachedImage = null),
-                                child: const Padding(
-                                  padding: EdgeInsets.all(4),
-                                  child: Icon(
-                                    LucideIcons.x,
-                                    size: 13,
-                                    color: Colors.white,
+                                onTap: _isSending ? null : _openAttachmentMenu,
+                                child: Opacity(
+                                  opacity: _isSending ? 0.45 : 1.0,
+                                  child: const SizedBox(
+                                    width: 36,
+                                    height: 36,
+                                    child: Center(
+                                      child: Icon(
+                                        LucideIcons.plus,
+                                        size: 18,
+                                        color: PlanoraColors.inkPrimary,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
+                          const SizedBox(width: 8),
+                          if (_isSending)
+                            PlanoraButton(
+                              label: 'Cancel',
+                              icon: LucideIcons.x,
+                              variant: PlanoraButtonVariant.secondary,
+                              compact: true,
+                              onPressed: _cancelGeneration,
+                            )
+                          else
+                            Material(
+                              color: PlanoraColors.accent,
+                              borderRadius: PlanoraRadii.pillBorder,
+                              child: InkWell(
+                                key: const ValueKey('ask-ai-send-btn'),
+                                borderRadius: PlanoraRadii.pillBorder,
+                                onTap: () => _sendPrompt(),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 8,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        LucideIcons.send,
+                                        size: 15,
+                                        color: Colors.white,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        'Send',
+                                        style: PlanoraTypography.labelLarge
+                                            .copyWith(
+                                              color: Colors.white,
+                                              fontSize: 13.5,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
                   ],
-                  Row(
-                    children: [
-                      Tooltip(
-                        message: 'Attach photo',
-                        child: InkWell(
-                          key: const ValueKey('ask-ai-attach-btn'),
-                          borderRadius: PlanoraRadii.pillBorder,
-                          onTap: _isSending ? null : _openAttachmentMenu,
-                          child: Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: PlanoraColors.surfaceSecondary,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: PlanoraColors.border),
-                            ),
-                            child: const Icon(
-                              LucideIcons.plus,
-                              size: 18,
-                              color: PlanoraColors.inkPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          key: const ValueKey('ask-ai-message-input'),
-                          controller: _inputCtrl,
-                          focusNode: _inputFocusNode,
-                          textInputAction: TextInputAction.send,
-                          onSubmitted: (_) => _sendPrompt(),
-                          style: PlanoraTypography.bodyMedium,
-                          decoration: InputDecoration(
-                            hintText: _attachedImage != null
-                                ? 'Ask about this photo (optional)'
-                                : 'Message',
-                            hintStyle: PlanoraTypography.bodySmall,
-                            filled: true,
-                            fillColor: PlanoraColors.surfaceSecondary,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 12,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: PlanoraRadii.mdBorder,
-                              borderSide:
-                                  const BorderSide(color: PlanoraColors.border),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: PlanoraRadii.mdBorder,
-                              borderSide:
-                                  const BorderSide(color: PlanoraColors.border),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: PlanoraRadii.mdBorder,
-                              borderSide: const BorderSide(
-                                color: PlanoraColors.accent,
-                                width: 1.5,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      if (_isSending)
-                        PlanoraButton(
-                          label: 'Cancel',
-                          icon: LucideIcons.x,
-                          variant: PlanoraButtonVariant.secondary,
-                          onPressed: _cancelGeneration,
-                        )
-                      else
-                        PlanoraButton(
-                          key: const ValueKey('ask-ai-send-btn'),
-                          label: 'Send',
-                          icon: LucideIcons.send,
-                          variant: PlanoraButtonVariant.accent,
-                          onPressed: () => _sendPrompt(),
-                        ),
-                    ],
-                  ),
-                ],
+                ),
               ),
             ),
           ),
