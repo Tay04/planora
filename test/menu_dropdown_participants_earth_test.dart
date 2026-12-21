@@ -355,5 +355,114 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'Currency Dropdown uses Menu Dropdown transition with scroll & selection, and Participants Screen matches Log Expense sheet size, top offset, dimmed Expense backdrop, and Confirm/Save bottom alignment',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final trip = _buildTrip(
+          id: 'trip-sheet-match',
+          title: 'George Town',
+          city: 'George Town',
+          country: 'Malaysia',
+          start: DateTime(2027, 1, 9),
+          end: DateTime(2027, 1, 12),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: createPlanoraTestOverrides(
+              tripRepo: FakeTripRepository(initialTrips: [trip]),
+            ),
+            child: const PlanoraApp(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Navigate to Expense tab and open Log Expense bottom sheet.
+        await tester.tap(find.text('EXPENSE'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Log Expense'));
+        await tester.pumpAndSettle();
+
+        // 1. Test Currency Dropdown Menu Transition & scrollable selection.
+        final currencyTrigger = find.byKey(
+          const ValueKey('log-expense-currency-dropdown'),
+        );
+        expect(currencyTrigger, findsOneWidget);
+        expect(
+          tester.widget<PlanoraMenuDropdown<String>>(currencyTrigger),
+          isA<PlanoraMenuDropdown<String>>(),
+        );
+
+        await tester.tap(currencyTrigger);
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(
+          find.byKey(const ValueKey('log-expense-currency-menu')),
+          findsOneWidget,
+        );
+        await tester.pumpAndSettle();
+
+        // Select Japanese Yen (JPY) from the scrollable dropdown menu.
+        final jpyOption = find.byKey(
+          const ValueKey('log-expense-currency-JPY'),
+        );
+        await tester.ensureVisible(jpyOption);
+        await tester.tap(jpyOption);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('log-expense-currency-menu')),
+          findsNothing,
+        );
+        expect(find.text('Japanese Yen (JPY)'), findsOneWidget);
+        expect(find.text('¥'), findsOneWidget);
+
+        // 2. Measure Log Expense sheet geometry & Save Expense button bottom before pushing Participants.
+        final logExpenseRect = tester.getRect(
+          find.byKey(const ValueKey('log-expense-page')),
+        );
+        final saveBtnRect = tester.getRect(
+          find.byKey(const ValueKey('save-expense-btn')),
+        );
+        // Sheet sits below the top of the screen (NOT full-screen) so Expense backdrop stays visible!
+        expect(logExpenseRect.top, greaterThan(40.0));
+
+        // Open Participants inside the same rounded modal sheet with iOS Parallax transition.
+        final openBtn = find.byKey(const ValueKey('open-participants-btn'));
+        await tester.ensureVisible(openBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(openBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byType(PlanoraParallaxTransition), findsWidgets);
+        await tester.pumpAndSettle();
+
+        final participantsRect = tester.getRect(
+          find.byKey(const ValueKey('participants-screen')),
+        );
+        final confirmBtnRect = tester.getRect(
+          find.byKey(const ValueKey('confirm-participants-btn')),
+        );
+
+        // Exact frame match with Log Expense (height, width, top, bottom) — never expands full-screen!
+        expect(participantsRect.top, closeTo(logExpenseRect.top, 1.0));
+        expect(participantsRect.height, closeTo(logExpenseRect.height, 1.0));
+        expect(participantsRect.width, closeTo(logExpenseRect.width, 1.0));
+        expect(confirmBtnRect.bottom, closeTo(saveBtnRect.bottom, 1.0));
+
+        // Background Expense page remains rendered behind the modal sheet barrier.
+        expect(find.text('Expense'), findsOneWidget);
+
+        // Back returns smoothly to Log Expense with JPY currency preserved.
+        await tester.tap(find.byKey(const ValueKey('participants-back-btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('Japanese Yen (JPY)'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

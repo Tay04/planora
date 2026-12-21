@@ -39,6 +39,7 @@ class PlanoraMenuDropdown<T> extends StatefulWidget {
     this.enabled = true,
     this.menuMinWidth = 148,
     this.menuMaxWidth = 220,
+    this.menuMaxHeight,
     this.menuAlignRight = true,
     this.triggerBackgroundColor = PlanoraColors.surfaceSecondary,
     this.triggerBorderColor = PlanoraColors.border,
@@ -69,6 +70,7 @@ class PlanoraMenuDropdown<T> extends StatefulWidget {
   final bool enabled;
   final double menuMinWidth;
   final double menuMaxWidth;
+  final double? menuMaxHeight;
   final bool menuAlignRight;
   final Color triggerBackgroundColor;
   final Color? triggerBorderColor;
@@ -147,7 +149,10 @@ class _PlanoraMenuDropdownState<T> extends State<PlanoraMenuDropdown<T>>
     _triggerRect = topLeft & size;
 
     final screenSize = overlayBox?.size ?? MediaQuery.sizeOf(context);
-    final estimatedHeight = (widget.items.length * 44.0) + 16.0;
+    final estimatedHeight = ((widget.items.length * 44.0) + 16.0).clamp(
+      60.0,
+      widget.menuMaxHeight ?? (screenSize.height * 0.44).clamp(180.0, 360.0),
+    );
     final spaceBelow = screenSize.height - _triggerRect.bottom - 16.0;
     final spaceAbove = _triggerRect.top - 16.0;
     _openAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
@@ -173,6 +178,7 @@ class _PlanoraMenuDropdownState<T> extends State<PlanoraMenuDropdown<T>>
         alignRight: widget.menuAlignRight,
         minWidth: widget.menuMinWidth,
         maxWidth: widget.menuMaxWidth,
+        maxHeight: widget.menuMaxHeight,
         items: widget.items,
         selectedValue: widget.value,
         selectedBackgroundColor: widget.selectedItemBackgroundColor,
@@ -304,6 +310,7 @@ class _PlanoraMenuDropdownOverlay<T> extends StatelessWidget {
     required this.isClosing,
     required this.onDismiss,
     required this.onSelect,
+    this.maxHeight,
     this.menuKey,
   });
 
@@ -314,6 +321,7 @@ class _PlanoraMenuDropdownOverlay<T> extends StatelessWidget {
   final bool alignRight;
   final double minWidth;
   final double maxWidth;
+  final double? maxHeight;
   final List<PlanoraMenuDropdownItem<T>> items;
   final T selectedValue;
   final Color selectedBackgroundColor;
@@ -430,7 +438,8 @@ class _PlanoraMenuDropdownOverlay<T> extends StatelessWidget {
                   padding: const EdgeInsets.all(6),
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
-                      maxHeight: (screenSize.height * 0.42).clamp(160.0, 320.0),
+                      maxHeight: maxHeight ??
+                          (screenSize.height * 0.44).clamp(180.0, 360.0),
                     ),
                     child: SingleChildScrollView(
                       child: Column(
