@@ -63,11 +63,15 @@ class PlanoraAdaptiveScaffold extends StatelessWidget {
 
   final StatefulNavigationShell navigationShell;
 
-  void _onSelectIndex(int index) {
-    navigationShell.goBranch(
-      index,
-      initialLocation: index == navigationShell.currentIndex,
-    );
+  void _onSelectIndex(BuildContext context, int index) {
+    // Switch Bottom Navigation branches without accumulating browser/router
+    // back history entries so swiping back cannot jump between top-level tabs.
+    Router.neglect(context, () {
+      navigationShell.goBranch(
+        index,
+        initialLocation: index == navigationShell.currentIndex,
+      );
+    });
   }
 
   @override
@@ -80,7 +84,7 @@ class PlanoraAdaptiveScaffold extends StatelessWidget {
         body: SafeArea(bottom: false, child: navigationShell),
         bottomNavigationBar: _DockedBottomBar(
           currentIndex: navigationShell.currentIndex,
-          onSelect: _onSelectIndex,
+          onSelect: (index) => _onSelectIndex(context, index),
         ),
       );
     }
@@ -93,7 +97,7 @@ class PlanoraAdaptiveScaffold extends StatelessWidget {
             children: [
               _TabletNavRail(
                 currentIndex: navigationShell.currentIndex,
-                onSelect: _onSelectIndex,
+                onSelect: (index) => _onSelectIndex(context, index),
               ),
               const VerticalDivider(width: 1),
               Expanded(child: navigationShell),
@@ -110,7 +114,7 @@ class PlanoraAdaptiveScaffold extends StatelessWidget {
         children: [
           _DesktopSidebar(
             currentIndex: navigationShell.currentIndex,
-            onSelect: _onSelectIndex,
+            onSelect: (index) => _onSelectIndex(context, index),
           ),
           const VerticalDivider(width: 1),
           Expanded(child: navigationShell),

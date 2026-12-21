@@ -43,6 +43,20 @@ abstract final class PlanoraTheme {
       colorScheme: colorScheme,
       scaffoldBackgroundColor: PlanoraColors.canvas,
       textTheme: textTheme,
+      // Globally disable left-to-right edge swipe-back transitions (including
+      // Cupertino's interactive pop gesture on iOS/macOS) so users navigate
+      // strictly via explicit Back buttons or Bottom Navigation, while keeping
+      // Swipe-to-Delete, FlutterMap dragging, horizontal scroll & Bottom Sheets intact.
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.iOS: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.macOS: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.windows: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.linux: PlanoraNoSwipePageTransitionsBuilder(),
+          TargetPlatform.fuchsia: PlanoraNoSwipePageTransitionsBuilder(),
+        },
+      ),
       splashColor: PlanoraColors.accentSoft.withValues(alpha: 0.7),
       highlightColor: PlanoraColors.surfaceSecondary.withValues(alpha: 0.6),
       dividerTheme: const DividerThemeData(
@@ -123,6 +137,41 @@ abstract final class PlanoraTheme {
             width: PlanoraStrokes.emphasis,
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Smooth, non-gesture-driven page transition applied across all platforms.
+/// Deliberately omits `CupertinoRouteTransitionMixin`'s left-edge drag detector
+/// so swiping left-to-right can never pop any Planora route.
+class PlanoraNoSwipePageTransitionsBuilder extends PageTransitionsBuilder {
+  const PlanoraNoSwipePageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return child;
+    }
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return FadeTransition(
+      opacity: curved,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0.04, 0),
+          end: Offset.zero,
+        ).animate(curved),
+        child: child,
       ),
     );
   }

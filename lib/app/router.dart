@@ -48,6 +48,11 @@ final planoraRouterProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: '/plan',
+    // Replace rather than push browser history entries on Web so Bottom
+    // Navigation and in-app route transitions never build a browser back stack
+    // that iOS Safari's left-edge swipe gesture could swipe back through.
+    // In-app Back buttons still use GoRouter's internal navigation stack.
+    routerNeglect: true,
     refreshListenable: refresh,
     redirect: (context, state) {
       if (isDisposed) return null;
