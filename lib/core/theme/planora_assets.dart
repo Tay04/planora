@@ -37,6 +37,7 @@ abstract final class PlanoraAssets {
   static const String icCurrency = 'assets/icons/features/ic_currency.png';
   static const String icDestination =
       'assets/icons/features/ic_destination.png';
+  static const String icEarth = 'assets/icons/features/ic_earth.png';
   static const String icInterests = 'assets/icons/features/ic_interests.png';
   static const String icJoinTrip = 'assets/icons/features/ic_join_trip.png';
   static const String icRoute = 'assets/icons/features/ic_route.png';

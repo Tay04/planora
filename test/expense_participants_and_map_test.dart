@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:planora/core/theme/planora_colors.dart';
 import 'package:planora/features/expense_tracker/domain/expense_models.dart';
@@ -199,21 +198,13 @@ void main() {
         expect(_isPayerEnabled(tester, kTestPartnerUid), isFalse);
         expect(_isConfirmEnabled(tester), isFalse);
 
-        // 4. Even if user leaves Participants via '<' and taps Save Expense,
-        // pre-save validation blocks Firestore write and re-opens Participants!
-        await tester.tap(find.byIcon(LucideIcons.chevronLeft));
+        // 4. Leaving Participants via Back ('<') discards unconfirmed edits
+        // and restores Log Expense with the original 3-member Equal split intact.
+        await tester.tap(find.byKey(const ValueKey('participants-back-btn')));
         await tester.pumpAndSettle();
 
         expect(find.byKey(const ValueKey('save-expense-btn')), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('save-expense-btn')));
-        await tester.pumpAndSettle();
-
-        final stored = await expenseRepo.watchExpenses(trip.id, kTestUid).first;
-        expect(stored, isEmpty);
-        expect(
-          find.text('Select at least 2 participants to split the expense.'),
-          findsOneWidget,
-        );
+        expect(find.text('Paid by Me · 3 split'), findsOneWidget);
       },
     );
 

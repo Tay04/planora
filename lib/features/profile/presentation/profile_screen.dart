@@ -13,6 +13,7 @@ import '../../../core/widgets/animated_navigation_arrow.dart';
 import '../../../core/widgets/loading_button.dart';
 import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
+import '../../../core/widgets/planora_menu_dropdown.dart';
 import '../../../core/widgets/planora_section_header.dart';
 import '../../../core/widgets/planora_status_tag.dart';
 import '../../../core/widgets/planora_user_avatar.dart';
@@ -279,46 +280,33 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   ),
                   const SizedBox(width: 8),
                   if (availableYears.length > 1)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
+                    PlanoraMenuDropdown<int>(
+                      key: const ValueKey('travel-stories-year-dropdown'),
+                      menuKey: const ValueKey('travel-stories-year-menu'),
+                      value: activeYear,
+                      menuMinWidth: 144,
+                      triggerBackgroundColor: PlanoraColors.ochreSoft,
+                      triggerBorderColor: null,
+                      triggerPadding: const EdgeInsets.symmetric(
                         horizontal: 10,
-                        vertical: 2,
+                        vertical: 5,
                       ),
-                      decoration: const BoxDecoration(
-                        color: PlanoraColors.ochreSoft,
-                        borderRadius: PlanoraRadii.pillBorder,
+                      triggerIconColor: PlanoraColors.ochreInk,
+                      triggerTextStyle: PlanoraTypography.monoTag.copyWith(
+                        color: PlanoraColors.ochreInk,
                       ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<int>(
-                          key: const ValueKey('travel-stories-year-dropdown'),
-                          value: activeYear,
-                          isDense: true,
-                          dropdownColor: PlanoraColors.surface,
-                          icon: const Padding(
-                            padding: EdgeInsets.only(left: 4),
-                            child: Icon(
-                              LucideIcons.chevronDown,
-                              size: 13,
-                              color: PlanoraColors.ochreInk,
-                            ),
-                          ),
-                          style: PlanoraTypography.monoTag.copyWith(
-                            color: PlanoraColors.ochreInk,
-                          ),
-                          items: availableYears.map((y) {
-                            return DropdownMenuItem<int>(
-                              key: ValueKey('travel-stories-year-$y'),
-                              value: y,
-                              child: Text('$y RECAP'),
-                            );
-                          }).toList(),
-                          onChanged: (y) {
-                            if (y != null) {
-                              setState(() => _selectedStoryYear = y);
-                            }
-                          },
-                        ),
-                      ),
+                      selectedItemBackgroundColor: PlanoraColors.ochreSoft,
+                      selectedItemTextColor: PlanoraColors.ochreInk,
+                      items: availableYears.map((y) {
+                        return PlanoraMenuDropdownItem<int>(
+                          itemKey: ValueKey('travel-stories-year-$y'),
+                          value: y,
+                          label: '$y RECAP',
+                        );
+                      }).toList(),
+                      onChanged: (y) {
+                        setState(() => _selectedStoryYear = y);
+                      },
                     )
                   else
                     PlanoraStatusTag(
@@ -338,7 +326,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                       key: const ValueKey('travel-stories-countries'),
                       num: '${yearStats.countries}',
                       label: 'COUNTRIES',
-                      icon: LucideIcons.globe,
+                      assetPath: PlanoraAssets.icEarth,
                     ),
                   ),
                   Expanded(
@@ -517,28 +505,23 @@ class _StoryMetric extends StatelessWidget {
     super.key,
     required this.num,
     required this.label,
-    this.icon,
-    this.assetPath,
+    required this.assetPath,
   });
 
   final String num;
   final String label;
-  final IconData? icon;
-  final String? assetPath;
+  final String assetPath;
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        if (assetPath != null)
-          Image.asset(
-            assetPath!,
-            width: 24,
-            height: 24,
-            fit: BoxFit.contain,
-          )
-        else if (icon != null)
-          Icon(icon, size: 22, color: PlanoraColors.accent),
+        Image.asset(
+          assetPath,
+          width: 24,
+          height: 24,
+          fit: BoxFit.contain,
+        ),
         const SizedBox(height: 6),
         Text(num, style: PlanoraTypography.headlineLarge),
         const SizedBox(height: 2),

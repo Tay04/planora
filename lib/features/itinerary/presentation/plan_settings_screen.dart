@@ -23,6 +23,7 @@ import '../../../core/widgets/planora_button.dart';
 import '../../../core/widgets/planora_card.dart';
 import '../../../core/widgets/planora_duration_picker.dart';
 import '../../../core/widgets/planora_image_source_sheet.dart';
+import '../../../core/widgets/planora_menu_dropdown.dart';
 import '../../../core/widgets/planora_status_tag.dart';
 import '../../../core/widgets/planora_text_field.dart';
 import '../../../core/widgets/planora_user_avatar.dart';
@@ -1487,38 +1488,51 @@ class _PlanSettingsScreenState extends ConsumerState<PlanSettingsScreen> {
                                         tone: PlanoraTagTone.coral,
                                       )
                                     else if (isOwner) ...[
-                                      DropdownButtonHideUnderline(
-                                        child: DropdownButton<String>(
-                                          key: ValueKey(
-                                            'member-role-dropdown-${member.uid}',
-                                          ),
-                                          value: normalizedRole,
-                                          style: PlanoraTypography.bodySmall
-                                              .copyWith(
-                                            color: PlanoraColors.inkPrimary,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                          items: const [
-                                            DropdownMenuItem(
-                                              value: 'editor',
-                                              child: Text('Editor'),
-                                            ),
-                                            DropdownMenuItem(
-                                              value: 'viewer',
-                                              child: Text('Viewer'),
-                                            ),
-                                          ],
-                                          onChanged: (nextRole) {
-                                            if (nextRole == null ||
-                                                nextRole == normalizedRole) {
-                                              return;
-                                            }
-                                            setState(() {
-                                              _draftMemberRoles[member.uid] =
-                                                  nextRole;
-                                            });
-                                          },
+                                      PlanoraMenuDropdown<String>(
+                                        key: ValueKey(
+                                          'member-role-dropdown-${member.uid}',
                                         ),
+                                        menuKey: ValueKey(
+                                          'member-role-menu-${member.uid}',
+                                        ),
+                                        value: normalizedRole,
+                                        menuMinWidth: 140,
+                                        triggerBackgroundColor:
+                                            PlanoraColors.surfaceSecondary,
+                                        triggerBorderColor:
+                                            PlanoraColors.border,
+                                        triggerPadding:
+                                            const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        triggerIconColor:
+                                            PlanoraColors.inkSecondary,
+                                        triggerTextStyle:
+                                            PlanoraTypography.bodySmall
+                                                .copyWith(
+                                          color: PlanoraColors.inkPrimary,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                        items: const [
+                                          PlanoraMenuDropdownItem<String>(
+                                            value: 'editor',
+                                            label: 'Editor',
+                                          ),
+                                          PlanoraMenuDropdownItem<String>(
+                                            value: 'viewer',
+                                            label: 'Viewer',
+                                          ),
+                                        ],
+                                        onChanged: (nextRole) {
+                                          if (nextRole == normalizedRole) {
+                                            return;
+                                          }
+                                          setState(() {
+                                            _draftMemberRoles[member.uid] =
+                                                nextRole;
+                                          });
+                                        },
                                       ),
                                       IconButton(
                                         tooltip: 'Remove member',

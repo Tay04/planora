@@ -168,3 +168,27 @@ CustomTransitionPage<T> buildPlanoraParallaxPage<T>({
     child: child,
   );
 }
+
+/// Reusable imperative [PageRoute] using Planora's 300ms 100%-opaque iOS
+/// Parallax Screen Transition with swipe-back disabled.
+class PlanoraParallaxPageRoute<T> extends PageRouteBuilder<T> {
+  PlanoraParallaxPageRoute({
+    required WidgetBuilder builder,
+    super.settings,
+  }) : super(
+          transitionDuration: PlanoraParallaxTransition.duration,
+          reverseTransitionDuration: PlanoraParallaxTransition.duration,
+          opaque: true,
+          barrierDismissible: false,
+          pageBuilder: (context, animation, secondaryAnimation) =>
+              builder(context),
+          transitionsBuilder:
+              (context, animation, secondaryAnimation, child) {
+            return PlanoraParallaxTransition(
+              animation: animation,
+              secondaryAnimation: secondaryAnimation,
+              child: child,
+            );
+          },
+        );
+}

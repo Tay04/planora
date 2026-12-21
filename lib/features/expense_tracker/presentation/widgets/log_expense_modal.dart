@@ -7,6 +7,7 @@ import '../../../../app/app_providers.dart';
 import '../../../../core/network/planora_api_client.dart';
 import '../../../../core/theme/planora_assets.dart';
 import '../../../../core/theme/planora_colors.dart';
+import '../../../../core/theme/planora_page_transitions.dart';
 import '../../../../core/theme/planora_tokens.dart';
 import '../../../../core/theme/planora_typography.dart';
 import '../../../../core/utils/planora_image_picker.dart';
@@ -17,10 +18,10 @@ import '../../../../core/widgets/loading_button.dart';
 import '../../../../core/widgets/planora_button.dart';
 import '../../../../core/widgets/planora_image_source_sheet.dart';
 import '../../../../core/widgets/planora_pricing_row.dart';
-import '../../../../core/widgets/planora_sliding_tabs.dart';
 import '../../../../core/widgets/planora_user_avatar.dart';
 import '../../../plan_hub/domain/trip_models.dart';
 import '../../domain/expense_models.dart';
+import '../participants_screen.dart';
 
 /// Unified Lucide icon lookup for each expense category (zero emojis).
 IconData expenseCategoryIcon(String category) {
@@ -104,17 +105,12 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
   String? _activityDate;
   ReferencePriceSnapshot? _referenceSnapshot;
   final Map<String, TextEditingController> _exactControllers = {};
-  final Map<String, FocusNode> _exactFocusNodes = {};
-  final Map<String, GlobalKey> _exactRowKeys = {};
   final ScrollController _bodyScrollCtrl = ScrollController();
-  final ScrollController _participantsScrollCtrl = ScrollController();
-  bool _showParticipantsView = false;
   bool _isSaving = false;
   bool _saveSuccess = false;
   String? _error;
   bool _amountHasError = false;
   int _amountShakeTrigger = 0;
-  int _manualSplitShakeTrigger = 0;
 
   static const int _maxExpenseTitleLength = 120;
 
@@ -124,39 +120,50 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     return trimmed.substring(0, _maxExpenseTitleLength).trim();
   }
 
-  FocusNode _focusNodeFor(String uid) {
-    return _exactFocusNodes.putIfAbsent(uid, () {
-      final node = FocusNode();
-      node.addListener(() {
-        if (node.hasFocus) {
-          _ensureMemberRowVisible(uid);
-        }
-      });
-      return node;
-    });
-  }
-
-  GlobalKey _rowKeyFor(String uid) {
-    return _exactRowKeys.putIfAbsent(uid, () => GlobalKey());
-  }
-
-  void _ensureMemberRowVisible(String uid) {
-    void scrollNow() {
-      if (!mounted) return;
-      final rowCtx = _exactRowKeys[uid]?.currentContext;
-      if (rowCtx != null) {
-        Scrollable.ensureVisible(
-          rowCtx,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-          alignment: 0.30,
-        );
-      }
+  Future<void> _openParticipantsScreen({
+    String? initialError,
+    bool shakeManual = false,
+  }) async {
+    FocusScope.of(context).unfocus();
+    final initialManual = <String, String>{};
+    for (final m in _orderedMembers()) {
+      initialManual[m.uid] = _exactControllers[m.uid]?.text ?? '';
     }
 
-    WidgetsBinding.instance.addPostFrameCallback((_) => scrollNow());
-    // Re-check after iOS Safari keyboard animation finishes resizing viewInsets.
-    Future<void>.delayed(const Duration(milliseconds: 260), scrollNow);
+    final result = await Navigator.of(context).push<ParticipantsSplitResult>(
+      PlanoraParallaxPageRoute<ParticipantsSplitResult>(
+        builder: (_) => ParticipantsScreen(
+          trip: widget.trip,
+          currentUid: widget.currentUid,
+          currency: _currency,
+          amountMinor: _amountMinor,
+          formattedTotalDisplay: _formattedExpressionDisplay,
+          initialSplitMode: _splitMode,
+          initialVisibility: _visibility,
+          initialPaidBy: _paidBy,
+          initialParticipants: Set<String>.from(_participants),
+          initialManualAmountsByUid: initialManual,
+          initialError: initialError,
+          initialShakeManual: shakeManual,
+        ),
+      ),
+    );
+
+    if (result == null || !mounted) return;
+    setState(() {
+      _splitMode = result.splitMode;
+      _visibility = result.visibility;
+      _paidBy = result.paidBy;
+      _participants = Set<String>.from(result.participants);
+      for (final entry in result.manualAmountsByUid.entries) {
+        final ctrl = _exactControllers.putIfAbsent(
+          entry.key,
+          () => TextEditingController(),
+        );
+        ctrl.text = entry.value;
+      }
+      _error = null;
+    });
   }
 
   String _friendlySaveExpenseError(Object err) {
@@ -329,12 +336,8 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
   void dispose() {
     _titleCtrl.dispose();
     _bodyScrollCtrl.dispose();
-    _participantsScrollCtrl.dispose();
     for (final c in _exactControllers.values) {
       c.dispose();
-    }
-    for (final f in _exactFocusNodes.values) {
-      f.dispose();
     }
     super.dispose();
   }
@@ -1063,14 +1066,13 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     _reconcilePayerForSelection();
     final splitValidation = _validateSplitState();
     if (!splitValidation.valid) {
-      setState(() {
-        _showParticipantsView = true;
-        _error = splitValidation.errorMessage ??
-            'Select at least 2 participants to split the expense.';
-        if (_splitMode == ExpenseSplitMode.exact) {
-          _manualSplitShakeTrigger++;
-        }
-      });
+      final msg = splitValidation.errorMessage ??
+          'Select at least 2 participants to split the expense.';
+      setState(() => _error = msg);
+      await _openParticipantsScreen(
+        initialError: msg,
+        shakeManual: _splitMode == ExpenseSplitMode.exact,
+      );
       return;
     }
 
@@ -1281,78 +1283,24 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
               ),
             ),
 
-            // ── Main Content: Compact Participants View vs. Unified Scrollable Form ──
-            if (_showParticipantsView) ...[
-              // Compact total strip so Participants & Manual Split get maximum height above mobile keyboard
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: Container(
-                  key: const ValueKey('participants-total-summary-bar'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: PlanoraColors.accentSoft,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: PlanoraColors.accentBorder),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Expense Total ($_currency)',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: PlanoraTypography.labelLarge.copyWith(
-                            fontSize: 12.5,
-                            color: PlanoraColors.inkSecondary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '$symbol $_formattedExpressionDisplay',
-                        style: PlanoraTypography.titleMedium.copyWith(
-                          fontSize: 16,
-                          color: PlanoraColors.inkPrimary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Flexible(
-                child: Container(
-                  decoration: const BoxDecoration(
-                    color: PlanoraColors.surface,
-                    borderRadius:
-                        BorderRadius.vertical(top: Radius.circular(24)),
-                    border: Border(
-                      top: BorderSide(color: PlanoraColors.border),
-                    ),
-                  ),
-                  child: _buildParticipantsPane(settledAmountMinor),
-                ),
-              ),
-            ] else ...[
-              Flexible(
-                child: SingleChildScrollView(
-                  controller: _bodyScrollCtrl,
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // ── Top Inputs: Outlined Amount Box + Note Pill + Receipt Preview ──
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // Large Soft Sky-Blue Amount Card (shakes only on invalid <= 0 submit)
-                            ErrorShake(
+            // ── Main Content: Unified Scrollable Expense Form ──
+            Flexible(
+              child: SingleChildScrollView(
+                controller: _bodyScrollCtrl,
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // ── Top Inputs: Outlined Amount Box + Note Pill + Receipt Preview ──
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Large Soft Sky-Blue Amount Card (shakes only on invalid <= 0 submit)
+                          ErrorShake(
                               key: const ValueKey('log-expense-amount-shake'),
                               trigger: _amountShakeTrigger,
                               child: Container(
@@ -1889,7 +1837,6 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
                   ),
                 ),
               ),
-            ],
           ],
         ),
       ),
@@ -2116,8 +2063,7 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
                           child: InkWell(
                             key: const ValueKey('open-participants-btn'),
                             borderRadius: BorderRadius.circular(14),
-                            onTap: () =>
-                                setState(() => _showParticipantsView = true),
+                            onTap: _openParticipantsScreen,
                             child: Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 12,
@@ -2268,488 +2214,6 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     );
   }
 
-  Widget _buildParticipantsPane(int settledAmountMinor) {
-    final members = _orderedMembers();
-    final activeParticipants = _checkedParticipantsOrdered();
-    final equalRecordingShares = activeParticipants.isNotEmpty
-        ? ExpenseMath.computeEqualShares(_amountMinor, activeParticipants)
-        : const <String, int>{};
-    // Input and validation always use the active Recording Currency (`_currency`)!
-    final recordingSymbol = currencySymbolFor(_currency);
-    final isManual = _splitMode == ExpenseSplitMode.exact;
-    final splitValidation = _validateSplitState();
-    final manualInvalid = isManual && !splitValidation.manualValid;
-    final manualRemainingMinor =
-        isManual ? (_amountMinor - splitValidation.manualSumMinor) : 0;
-    final displayedError = splitValidation.errorMessage ?? _error;
-    final canConfirm = splitValidation.valid;
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Sub-view Header: < Participants + Live Manual Balance Pill
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 16, 6),
-          child: Row(
-            children: [
-              InkWell(
-                borderRadius: PlanoraRadii.pillBorder,
-                onTap: () {
-                  FocusScope.of(context).unfocus();
-                  setState(() => _showParticipantsView = false);
-                },
-                child: const Padding(
-                  padding: EdgeInsets.all(6),
-                  child: Icon(LucideIcons.chevronLeft, size: 20),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  'Participants',
-                  style: PlanoraTypography.headlineMedium.copyWith(
-                    fontSize: 18,
-                  ),
-                ),
-              ),
-              if (isManual &&
-                  splitValidation.hasEnoughParticipants &&
-                  _amountMinor > 0)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: !manualInvalid
-                        ? PlanoraColors.sageSoft
-                        : PlanoraColors.ochreSoft,
-                    borderRadius: PlanoraRadii.pillBorder,
-                  ),
-                  child: Text(
-                    !manualInvalid
-                        ? 'Matched'
-                        : (manualRemainingMinor > 0
-                            ? 'Left ${ExpenseMath.formatMinor(manualRemainingMinor, _currency)}'
-                            : 'Over ${ExpenseMath.formatMinor(-manualRemainingMinor, _currency)}'),
-                    style: PlanoraTypography.monoTag.copyWith(
-                      color: !manualInvalid
-                          ? PlanoraColors.sageInk
-                          : PlanoraColors.ochreInk,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-
-        Flexible(
-          child: SingleChildScrollView(
-            controller: _participantsScrollCtrl,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Split Mode Sliding Switcher (Equal / Manual / Personal; Solo Trip restricts to Personal only)
-                Builder(
-                  builder: (context) {
-                    final modes = widget.trip.isSoloTrip
-                        ? const [ExpenseSplitMode.personal]
-                        : ExpenseSplitMode.values;
-                    final selectedIdx = modes.indexOf(_splitMode);
-                    return Align(
-                      alignment: Alignment.centerLeft,
-                      child: PlanoraSlidingTabs(
-                        key: const ValueKey('expense-split-mode-sliding-tabs'),
-                        indicatorKey: const ValueKey(
-                          'expense-split-mode-sliding-indicator',
-                        ),
-                        expand: false,
-                        scrollable: true,
-                        trackColor: PlanoraColors.canvas,
-                        trackBorderColor: PlanoraColors.border,
-                        trackPadding: const EdgeInsets.all(3),
-                        indicatorColor: PlanoraColors.accentSoft,
-                        indicatorBorderColor: PlanoraColors.accentBorder,
-                        activeTextColor: PlanoraColors.accentInk,
-                        inactiveTextColor: PlanoraColors.inkSecondary,
-                        tabPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 7,
-                        ),
-                        tabSpacing: 4,
-                        textStyle:
-                            PlanoraTypography.labelLarge.copyWith(fontSize: 12),
-                        items: modes
-                            .map((m) => PlanoraSlidingTabItem(label: m.label))
-                            .toList(),
-                        selectedIndex: selectedIdx >= 0 ? selectedIdx : 0,
-                        onSelected: (index) {
-                          final mode = modes[index];
-                          setState(() {
-                            _splitMode = mode;
-                            _visibility = mode == ExpenseSplitMode.personal
-                                ? ExpenseVisibility.private
-                                : ExpenseVisibility.group;
-                            _error = null;
-                            if (mode != ExpenseSplitMode.personal) {
-                              _reconcilePayerForSelection();
-                              for (final m in members) {
-                                if (!_participants.contains(m.uid)) {
-                                  _exactControllers[m.uid]?.text = '';
-                                }
-                              }
-                            }
-                          });
-                        },
-                      ),
-                    );
-                  },
-                ),
-                const SizedBox(height: 8),
-                if (_splitMode == ExpenseSplitMode.personal)
-                  Row(
-                    children: [
-                      const Icon(
-                        LucideIcons.lock,
-                        size: 13,
-                        color: PlanoraColors.inkMuted,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'Private expense · visible only to you and excluded from group settlement.',
-                          style: PlanoraTypography.bodySmall,
-                        ),
-                      ),
-                    ],
-                  )
-                else ...[
-                  if (displayedError != null) ...[
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Text(
-                        displayedError,
-                        key: const ValueKey('manual-split-error-text'),
-                        style: PlanoraTypography.bodySmall.copyWith(
-                          color: PlanoraColors.danger,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                  // Member rows (Checkbox + Avatar + Name + Share Amount + Payer Pill)
-                  ...members.asMap().entries.map((entry) {
-                    final idx = entry.key;
-                    final m = entry.value;
-                    final isMe = m.uid == widget.currentUid;
-                    final isIncluded = _participants.contains(m.uid);
-                    final isPayer = isIncluded && _paidBy == m.uid;
-                    final shareMinor =
-                        isIncluded ? (equalRecordingShares[m.uid] ?? 0) : 0;
-                    final exactCtrl = _exactControllers.putIfAbsent(
-                      m.uid,
-                      () => TextEditingController(),
-                    );
-                    final focusNode = _focusNodeFor(m.uid);
-                    final rowKey = _rowKeyFor(m.uid);
-                    final isLastMember = idx == members.length - 1;
-
-                    return Container(
-                      key: rowKey,
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Row(
-                        children: [
-                          InkWell(
-                            key: ValueKey('participant-checkbox-${m.uid}'),
-                            borderRadius: PlanoraRadii.pillBorder,
-                            onTap: () {
-                              setState(() {
-                                if (isIncluded) {
-                                  _participants.remove(m.uid);
-                                  // Auto-zero unchecked member's manual amount.
-                                  _exactControllers[m.uid]?.text = '';
-                                } else {
-                                  _participants.add(m.uid);
-                                }
-                                _reconcilePayerForSelection();
-                                _error = null;
-                              });
-                            },
-                            child: Container(
-                              width: 22,
-                              height: 22,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isIncluded
-                                    ? PlanoraColors.accent
-                                    : Colors.transparent,
-                                border: Border.all(
-                                  color: isIncluded
-                                      ? PlanoraColors.accent
-                                      : PlanoraColors.borderStrong,
-                                  width: 1.5,
-                                ),
-                              ),
-                              child: isIncluded
-                                  ? const Icon(
-                                      LucideIcons.check,
-                                      size: 13,
-                                      color: Colors.white,
-                                    )
-                                  : null,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          PlanoraUserAvatar(
-                            uid: m.uid,
-                            initials: m.initials,
-                            fallbackPhotoUrl: m.photoUrl,
-                            size: 30,
-                            backgroundColor: PlanoraColors.sageSoft,
-                            textColor: PlanoraColors.sageInk,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              isMe ? '${m.name.split(' ').first} (Me)' : m.name,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: PlanoraTypography.titleSmall,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          // Share amount box (wider for decimals like 22.40 / 1234.50)
-                          ErrorShake(
-                            key: ValueKey('manual-share-shake-${m.uid}'),
-                            trigger: isManual && isIncluded && manualInvalid
-                                ? _manualSplitShakeTrigger
-                                : 0,
-                            child: Container(
-                              width: isManual ? 108 : 92,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 7,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isManual &&
-                                        isIncluded &&
-                                        manualInvalid &&
-                                        _manualSplitShakeTrigger > 0
-                                    ? PlanoraColors.dangerSoft
-                                    : PlanoraColors.surfaceSecondary,
-                                borderRadius: PlanoraRadii.pillBorder,
-                                border: Border.all(
-                                  color: isManual &&
-                                          isIncluded &&
-                                          manualInvalid &&
-                                          _manualSplitShakeTrigger > 0
-                                      ? PlanoraColors.danger
-                                      : (isManual && isIncluded
-                                          ? PlanoraColors.accentBorder
-                                          : PlanoraColors.border),
-                                ),
-                              ),
-                              child: _splitMode == ExpenseSplitMode.exact &&
-                                      isIncluded
-                                  ? Row(
-                                      children: [
-                                        Text(
-                                          recordingSymbol,
-                                          style: PlanoraTypography.monoTag
-                                              .copyWith(
-                                            color: PlanoraColors.inkMuted,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Expanded(
-                                          child: TextField(
-                                            key: ValueKey(
-                                              'manual-share-${m.uid}',
-                                            ),
-                                            controller: exactCtrl,
-                                            focusNode: focusNode,
-                                            keyboardType: const TextInputType
-                                                .numberWithOptions(
-                                              decimal: true,
-                                              signed: false,
-                                            ),
-                                            textInputAction: isLastMember
-                                                ? TextInputAction.done
-                                                : TextInputAction.next,
-                                            inputFormatters: [
-                                              _DecimalAmountInputFormatter(),
-                                            ],
-                                            scrollPadding: const EdgeInsets.only(
-                                              bottom: 120,
-                                            ),
-                                            textAlign: TextAlign.right,
-                                            onTap: () =>
-                                                _ensureMemberRowVisible(m.uid),
-                                            onChanged: (_) => setState(() {
-                                              _error = null;
-                                            }),
-                                            onSubmitted: (_) {
-                                              if (!_validateSplitState().valid) {
-                                                setState(() {
-                                                  _manualSplitShakeTrigger++;
-                                                });
-                                              }
-                                            },
-                                            style: PlanoraTypography.monoData
-                                                .copyWith(fontSize: 13),
-                                            decoration: const InputDecoration(
-                                              filled: false,
-                                              isDense: true,
-                                              border: InputBorder.none,
-                                              enabledBorder: InputBorder.none,
-                                              focusedBorder: InputBorder.none,
-                                              contentPadding: EdgeInsets.zero,
-                                              hintText: '0.00',
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    )
-                                  : Text(
-                                      '$recordingSymbol ${(shareMinor / 100.0).toStringAsFixed(2)}',
-                                      textAlign: TextAlign.right,
-                                      style: PlanoraTypography.monoData.copyWith(
-                                        fontSize: 12,
-                                        color: isIncluded
-                                            ? PlanoraColors.inkPrimary
-                                            : PlanoraColors.inkMuted,
-                                      ),
-                                    ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          // Payer pill toggle (disabled for unchecked members)
-                          InkWell(
-                            key: ValueKey('participant-payer-${m.uid}'),
-                            borderRadius: PlanoraRadii.pillBorder,
-                            onTap: isIncluded
-                                ? () => setState(() {
-                                      _paidBy = m.uid;
-                                      _error = null;
-                                    })
-                                : null,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: !isIncluded
-                                    ? PlanoraColors.surfaceSecondary
-                                    : (isPayer
-                                        ? PlanoraColors.ctaDark
-                                        : PlanoraColors.surface),
-                                borderRadius: PlanoraRadii.pillBorder,
-                                border: Border.all(
-                                  color: !isIncluded
-                                      ? PlanoraColors.border
-                                      : (isPayer
-                                          ? PlanoraColors.ctaDark
-                                          : PlanoraColors.borderStrong),
-                                ),
-                              ),
-                              child: Text(
-                                'Payer',
-                                style: PlanoraTypography.labelLarge.copyWith(
-                                  fontSize: 11.5,
-                                  color: !isIncluded
-                                      ? PlanoraColors.inkMuted
-                                          .withValues(alpha: 0.55)
-                                      : (isPayer
-                                          ? PlanoraColors.ctaDarkInk
-                                          : PlanoraColors.inkSecondary),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-                ],
-              ],
-            ),
-          ),
-        ),
-
-        // Confirm Participants Button
-        SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
-            child: SizedBox(
-              height: 48,
-              child: Material(
-                color: canConfirm
-                    ? PlanoraColors.ctaDark
-                    : PlanoraColors.surfaceTertiary,
-                shape: const StadiumBorder(),
-                child: InkWell(
-                  key: const ValueKey('confirm-participants-btn'),
-                  customBorder: const StadiumBorder(),
-                  onTap: canConfirm
-                      ? () {
-                          FocusScope.of(context).unfocus();
-                          setState(() {
-                            _error = null;
-                            _showParticipantsView = false;
-                          });
-                        }
-                      : null,
-                  child: Center(
-                    child: Text(
-                      'Confirm',
-                      style: PlanoraTypography.labelLarge.copyWith(
-                        fontSize: 14.5,
-                        color: canConfirm
-                            ? PlanoraColors.ctaDarkInk
-                            : PlanoraColors.inkMuted,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Permissive 2-decimal positive amount input formatter that normalizes commas
-/// (from localized mobile decimal pads) into `.` and prevents invalid/negative characters.
-class _DecimalAmountInputFormatter extends TextInputFormatter {
-  @override
-  TextEditingValue formatEditUpdate(
-    TextEditingValue oldValue,
-    TextEditingValue newValue,
-  ) {
-    final normalized = newValue.text.replaceAll(',', '.');
-    if (normalized.isEmpty) {
-      return newValue.copyWith(text: '');
-    }
-    if (!RegExp(r'^\d*\.?\d{0,2}$').hasMatch(normalized)) {
-      return oldValue;
-    }
-    if (normalized.length > 10) {
-      return oldValue;
-    }
-    return newValue.copyWith(
-      text: normalized,
-      selection: TextSelection.collapsed(
-        offset: newValue.selection.end.clamp(0, normalized.length),
-      ),
-    );
-  }
 }
 
 /// 4x4 Calculator Keypad matching the reference layout:
