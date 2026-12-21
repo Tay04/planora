@@ -7,6 +7,7 @@ import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
 import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
+import '../../../core/theme/planora_page_transitions.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
 import '../../../core/widgets/animated_navigation_arrow.dart';
@@ -155,66 +156,24 @@ class _ExpenseScreenState extends ConsumerState<ExpenseScreen> {
         baselineTripId != null ? _lastRenderedMySpendingMinor : null;
     _clearPendingSpendingPopIn();
 
-    final bool? saved;
-    if (context.isCompact) {
-      saved = await showModalBottomSheet<bool>(
-        context: context,
-        useRootNavigator: true,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (modalCtx) {
-          final mq = MediaQuery.of(modalCtx);
-          final availableHeight =
-              (mq.size.height - mq.viewInsets.bottom - mq.padding.top - 12)
-                  .clamp(280.0, mq.size.height * 0.90);
-          return Padding(
-            padding: EdgeInsets.only(bottom: mq.viewInsets.bottom),
-            child: SizedBox(
-              height: availableHeight,
-              child: LogExpenseModal(
-                trip: trip,
-                currentUid: uid,
-                existing: existing,
-                initialLinkedStop: initialLinkedStop,
-                initialTitle: initialTitle,
-                initialAmountInput: initialAmountInput,
-                initialCurrency: initialCurrency,
-                initialCategory: initialCategory,
-                initialSpentAt: initialSpentAt,
-                initialReceiptUrl: initialReceiptUrl,
-              ),
-            ),
-          );
-        },
-      );
-    } else {
-      saved = await showDialog<bool>(
-        context: context,
-        useRootNavigator: true,
-        builder: (_) => Dialog(
-          backgroundColor: PlanoraColors.surface,
-          shape: const RoundedRectangleBorder(
-            borderRadius: PlanoraRadii.cardBorder,
-            side: BorderSide(color: PlanoraColors.border),
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460, maxHeight: 780),
-            child: LogExpenseModal(
-              trip: trip,
-              currentUid: uid,
-              existing: existing,
-              initialLinkedStop: initialLinkedStop,
-              initialTitle: initialTitle,
-              initialAmountInput: initialAmountInput,
-              initialCurrency: initialCurrency,
-              initialCategory: initialCategory,
-              initialSpentAt: initialSpentAt,
-              initialReceiptUrl: initialReceiptUrl,
-            ),
-          ),
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+
+    final saved = await Navigator.of(context, rootNavigator: true).push<bool>(
+      PlanoraParallaxPageRoute<bool>(
+        builder: (_) => LogExpenseModal(
+          trip: trip,
+          currentUid: uid,
+          existing: existing,
+          initialLinkedStop: initialLinkedStop,
+          initialTitle: initialTitle,
+          initialAmountInput: initialAmountInput,
+          initialCurrency: initialCurrency,
+          initialCategory: initialCategory,
+          initialSpentAt: initialSpentAt,
+          initialReceiptUrl: initialReceiptUrl,
         ),
-      );
-    }
+      ),
+    );
 
     if (saved == true && mounted) {
       if (baselineSpendingMinor != null && _lastTrackedTripId == trip.id) {
@@ -709,11 +668,7 @@ class _ExpenseScreenState extends ConsumerState<ExpenseScreen> {
               _clearPendingSpendingPopIn();
             } else if (mySpendingMinor != _pendingPopInBaselineMinor) {
               _clearPendingSpendingPopIn();
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  setState(() => _mySpendingPopInToken++);
-                }
-              });
+              _mySpendingPopInToken++;
             }
           }
         }

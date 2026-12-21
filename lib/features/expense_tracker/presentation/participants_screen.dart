@@ -424,7 +424,6 @@ class _ParticipantsScreenState extends State<ParticipantsScreen> {
           child: Container(
             decoration: const BoxDecoration(
               color: PlanoraColors.surface,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
               border: Border(
                 top: BorderSide(color: PlanoraColors.border),
               ),

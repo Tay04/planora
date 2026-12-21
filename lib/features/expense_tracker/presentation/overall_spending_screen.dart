@@ -8,6 +8,7 @@ import '../../../app/app_providers.dart';
 import '../../../core/responsive/planora_breakpoints.dart';
 import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
+import '../../../core/theme/planora_page_transitions.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
 import '../../../core/widgets/planora_button.dart';
@@ -77,42 +78,14 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
     }
   }
 
-  /// Opens LogExpenseModal pre-linked to the active Trip Plan.
+  /// Opens full-screen LogExpenseModal pre-linked to the active Trip Plan.
   Future<void> _openLogExpenseModal(Trip trip, String currentUid) async {
-    final bool? saved;
-    if (context.isCompact) {
-      saved = await showModalBottomSheet<bool>(
-        context: context,
-        useRootNavigator: true,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (modalCtx) => Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.viewInsetsOf(modalCtx).bottom,
-          ),
-          child: SizedBox(
-            height: MediaQuery.sizeOf(modalCtx).height * 0.90,
-            child: LogExpenseModal(trip: trip, currentUid: currentUid),
-          ),
-        ),
-      );
-    } else {
-      saved = await showDialog<bool>(
-        context: context,
-        useRootNavigator: true,
-        builder: (_) => Dialog(
-          backgroundColor: PlanoraColors.surface,
-          shape: const RoundedRectangleBorder(
-            borderRadius: PlanoraRadii.cardBorder,
-            side: BorderSide(color: PlanoraColors.border),
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460, maxHeight: 780),
-            child: LogExpenseModal(trip: trip, currentUid: currentUid),
-          ),
-        ),
-      );
-    }
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    final saved = await Navigator.of(context, rootNavigator: true).push<bool>(
+      PlanoraParallaxPageRoute<bool>(
+        builder: (_) => LogExpenseModal(trip: trip, currentUid: currentUid),
+      ),
+    );
     if (saved == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Expense saved')),

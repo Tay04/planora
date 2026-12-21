@@ -9,6 +9,7 @@ import '../../../app/app_providers.dart';
 import '../data/geo_weather_repository.dart';
 import '../../../core/theme/planora_assets.dart';
 import '../../../core/theme/planora_colors.dart';
+import '../../../core/theme/planora_page_transitions.dart';
 import '../../../core/theme/planora_tokens.dart';
 import '../../../core/theme/planora_typography.dart';
 import '../../../core/utils/map_launcher.dart';
@@ -356,51 +357,17 @@ class _TripDetailScreenState extends ConsumerState<TripDetailScreen> {
     final currentUid = ref.read(authStateProvider).value?.uid;
     if (currentUid == null || currentUid.isEmpty) return;
 
-    final isCompact = MediaQuery.sizeOf(context).width < 600;
-    final bool? saved;
-    if (isCompact) {
-      saved = await showModalBottomSheet<bool>(
-        context: context,
-        useRootNavigator: true,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (modalCtx) => Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.viewInsetsOf(modalCtx).bottom,
-          ),
-          child: SizedBox(
-            height: MediaQuery.sizeOf(modalCtx).height * 0.90,
-            child: LogExpenseModal(
-              trip: trip,
-              currentUid: currentUid,
-              existing: existing,
-              initialLinkedStop: existing == null ? stop : null,
-            ),
-          ),
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    final saved = await Navigator.of(context, rootNavigator: true).push<bool>(
+      PlanoraParallaxPageRoute<bool>(
+        builder: (_) => LogExpenseModal(
+          trip: trip,
+          currentUid: currentUid,
+          existing: existing,
+          initialLinkedStop: existing == null ? stop : null,
         ),
-      );
-    } else {
-      saved = await showDialog<bool>(
-        context: context,
-        useRootNavigator: true,
-        builder: (_) => Dialog(
-          backgroundColor: PlanoraColors.surface,
-          shape: const RoundedRectangleBorder(
-            borderRadius: PlanoraRadii.cardBorder,
-            side: BorderSide(color: PlanoraColors.border),
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460, maxHeight: 780),
-            child: LogExpenseModal(
-              trip: trip,
-              currentUid: currentUid,
-              existing: existing,
-              initialLinkedStop: existing == null ? stop : null,
-            ),
-          ),
-        ),
-      );
-    }
+      ),
+    );
     if (saved == true && mounted) {
       _showToast(
         existing == null

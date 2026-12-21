@@ -45,16 +45,15 @@ IconData expenseCategoryIcon(String category) {
   }
 }
 
-/// Adaptive Log/Edit Expense Modal featuring:
-/// - Outlined amount card with animated Menu Dropdown currency selector & live 24h FX preview
-/// - 2-row unified category pill grid
-/// - Nested [Navigator] so standalone [ParticipantsScreen] slides in/out with
-///   Planora's 300ms 100%-opaque iOS Parallax transition inside the EXACT same
-///   sheet/dialog height, width, top position, rounded corners, and dimmed
-///   Expense backdrop.
-/// - Date picker pill for `spentAt`
-/// - Full 4x4 2-decimal calculator keypad (+, -, =, AC, Backspace)
-class LogExpenseModal extends StatefulWidget {
+/// Full-screen Log / Edit Expense page featuring:
+/// - Pinned top AppBar & sky-blue Amount Card with animated Menu Dropdown currency
+///   selector & live 24h FX preview
+/// - Scrollable middle details area (note, scan receipt, link to place, categories,
+///   Paid by Me / Participants trigger, date picker, inline error)
+/// - Pinned bottom dock with 4x4 2-decimal calculator keypad and Save Expense CTA
+/// - Pushes full-screen [ParticipantsScreen] with Planora's 300ms 100%-opaque
+///   iOS Parallax transition (swipe-back disabled).
+class LogExpenseModal extends ConsumerStatefulWidget {
   const LogExpenseModal({
     super.key,
     required this.trip,
@@ -81,91 +80,10 @@ class LogExpenseModal extends StatefulWidget {
   final String? initialReceiptUrl;
 
   @override
-  State<LogExpenseModal> createState() => _LogExpenseModalHostState();
+  ConsumerState<LogExpenseModal> createState() => _LogExpenseModalState();
 }
 
-class _LogExpenseModalHostState extends State<LogExpenseModal> {
-  final GlobalKey<NavigatorState> _sheetNavKey = GlobalKey<NavigatorState>();
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRRect(
-      key: const ValueKey('log-expense-modal-frame'),
-      borderRadius: const BorderRadius.vertical(
-        top: Radius.circular(PlanoraRadii.card),
-      ),
-      child: PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, result) {
-          if (didPop) return;
-          final innerNav = _sheetNavKey.currentState;
-          if (innerNav != null && innerNav.canPop()) {
-            innerNav.pop();
-          } else {
-            Navigator.of(context).pop(false);
-          }
-        },
-        child: Navigator(
-          key: _sheetNavKey,
-          onGenerateRoute: (settings) {
-            return PlanoraParallaxPageRoute<void>(
-              settings: settings,
-              builder: (_) => _LogExpenseFormPage(
-                trip: widget.trip,
-                currentUid: widget.currentUid,
-                existing: widget.existing,
-                initialLinkedStop: widget.initialLinkedStop,
-                initialTitle: widget.initialTitle,
-                initialAmountInput: widget.initialAmountInput,
-                initialCurrency: widget.initialCurrency,
-                initialCategory: widget.initialCategory,
-                initialSpentAt: widget.initialSpentAt,
-                initialReceiptUrl: widget.initialReceiptUrl,
-                onCloseModal: (saved) {
-                  if (mounted) Navigator.of(context).pop(saved);
-                },
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-class _LogExpenseFormPage extends ConsumerStatefulWidget {
-  const _LogExpenseFormPage({
-    required this.trip,
-    required this.currentUid,
-    required this.onCloseModal,
-    this.existing,
-    this.initialLinkedStop,
-    this.initialTitle,
-    this.initialAmountInput,
-    this.initialCurrency,
-    this.initialCategory,
-    this.initialSpentAt,
-    this.initialReceiptUrl,
-  });
-
-  final Trip trip;
-  final String currentUid;
-  final ValueChanged<bool> onCloseModal;
-  final ExpenseItem? existing;
-  final TripStop? initialLinkedStop;
-  final String? initialTitle;
-  final String? initialAmountInput;
-  final String? initialCurrency;
-  final String? initialCategory;
-  final DateTime? initialSpentAt;
-  final String? initialReceiptUrl;
-
-  @override
-  ConsumerState<_LogExpenseFormPage> createState() =>
-      _LogExpenseFormPageState();
-}
-
-class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
+class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
   late final TextEditingController _titleCtrl;
   late String _amountInput; // current operand, e.g. "0", "42.50"
   double? _pendingOperand;
@@ -229,7 +147,6 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
           initialManualAmountsByUid: initialManual,
           initialError: initialError,
           initialShakeManual: shakeManual,
-          inModalSheet: true,
         ),
       ),
     );
@@ -408,7 +325,7 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
   }
 
   @override
-  void didUpdateWidget(covariant _LogExpenseFormPage oldWidget) {
+  void didUpdateWidget(covariant LogExpenseModal oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.trip.id != widget.trip.id ||
         oldWidget.trip.startDate != widget.trip.startDate ||
@@ -1253,7 +1170,7 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
         _saveSuccess = true;
       });
       await showBriefButtonSuccessBeat(context);
-      if (mounted) widget.onCloseModal(true);
+      if (mounted) Navigator.of(context).pop(true);
     } catch (e, st) {
       debugPrint('[LogExpenseModal] Save expense failed: $e\n$st');
       if (mounted) {
@@ -1301,87 +1218,83 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
         : [_currency, ...kExpenseCurrencies];
     final symbol = currencySymbolFor(_currency);
 
-    return Material(
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+
+    return Scaffold(
       key: const ValueKey('log-expense-page'),
-      color: PlanoraColors.canvas,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // ── Top Bar: Close (x), Centered Title, Right Expenses Pill ──
+      backgroundColor: PlanoraColors.canvas,
+      resizeToAvoidBottomInset: true,
+      appBar: AppBar(
+        backgroundColor: PlanoraColors.canvas,
+        surfaceTintColor: Colors.transparent,
+        centerTitle: true,
+        automaticallyImplyLeading: false,
+        leading: IconButton(
+          key: const ValueKey('log-expense-close-btn'),
+          tooltip: 'Close',
+          icon: const Icon(LucideIcons.x, size: 20),
+          onPressed: () => Navigator.of(context).pop(false),
+        ),
+        title: Text(
+          isEdit ? 'Edit Expense' : 'Log Expense',
+          style: PlanoraTypography.headlineMedium,
+        ),
+        actions: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 14, 8),
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'Close',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(LucideIcons.x, size: 20),
-                  onPressed: () => widget.onCloseModal(false),
-                ),
-                Expanded(
-                  child: Text(
-                    isEdit ? 'Edit Expense' : 'Log Expense',
-                    textAlign: TextAlign.center,
-                    style: PlanoraTypography.headlineMedium.copyWith(
-                      fontSize: 18,
-                    ),
+            padding: const EdgeInsets.only(right: 14),
+            child: Center(
+              child: InkWell(
+                borderRadius: PlanoraRadii.pillBorder,
+                onTap: () => Navigator.of(context).pop(false),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
                   ),
-                ),
-                InkWell(
-                  borderRadius: PlanoraRadii.pillBorder,
-                  onTap: () => widget.onCloseModal(false),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: PlanoraColors.accentSoft,
-                      borderRadius: PlanoraRadii.pillBorder,
-                      border: Border.all(color: PlanoraColors.accentBorder),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          LucideIcons.receiptText,
-                          size: 13,
+                  decoration: BoxDecoration(
+                    color: PlanoraColors.accentSoft,
+                    borderRadius: PlanoraRadii.pillBorder,
+                    border: Border.all(color: PlanoraColors.accentBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        LucideIcons.receiptText,
+                        size: 13,
+                        color: PlanoraColors.accentInk,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        'Expenses',
+                        style: PlanoraTypography.labelLarge.copyWith(
+                          fontSize: 12,
                           color: PlanoraColors.accentInk,
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          'Expenses',
-                          style: PlanoraTypography.labelLarge.copyWith(
-                            fontSize: 12,
-                            color: PlanoraColors.accentInk,
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
+              ),
             ),
           ),
-
-          // ── Main Content: Unified Scrollable Expense Form ──
-          Expanded(
-            child: SingleChildScrollView(
-                controller: _bodyScrollCtrl,
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // ── Top Inputs: Outlined Amount Box + Note Pill + Receipt Preview ──
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // Large Soft Sky-Blue Amount Card (shakes only on invalid <= 0 submit)
-                          ErrorShake(
+        ],
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1),
+        ),
+      ),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // ── Fixed Top: Outlined Amount Display Card (never scrolls) ──
+              Padding(
+                key: const ValueKey('log-expense-pinned-amount-header'),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+                child: ErrorShake(
                               key: const ValueKey('log-expense-amount-shake'),
                               trigger: _amountShakeTrigger,
                               child: Container(
@@ -1622,9 +1535,20 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
                               ),
                               ),
                             ),
-                            const SizedBox(height: 10),
+              ),
 
-                            // Note / Description Pill Input
+              // ── Scrollable Middle: Expense Details Only ──
+              Expanded(
+                child: SingleChildScrollView(
+                  key: const ValueKey('log-expense-details-scroll'),
+                  controller: _bodyScrollCtrl,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Note / Description Pill Input
                             Container(
                               padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
                               decoration: BoxDecoration(
@@ -1891,44 +1815,57 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
                                 ),
                               ),
                             ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // ── Bottom White Sheet Panel: Categories + Participants Row + Keypad ──
-                      Container(
-                        decoration: const BoxDecoration(
-                          color: PlanoraColors.surface,
-                          borderRadius:
-                              BorderRadius.vertical(top: Radius.circular(24)),
-                          border: Border(
-                            top: BorderSide(color: PlanoraColors.border),
+                          const SizedBox(height: 12),
+                          // Link to Place, Categories, Paid by Me + Date, Inline Error
+                          Container(
+                            padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+                            decoration: BoxDecoration(
+                              color: PlanoraColors.surface,
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(color: PlanoraColors.border),
+                            ),
+                            child: _buildMiddleExpenseDetails(),
                           ),
-                        ),
-                        child: _buildKeypadPaneBody(),
+                        ],
                       ),
-                    ],
+                    ),
+              ),
+
+              // ── Fixed Bottom: Calculator Keypad + Save Expense CTA (never scrolls) ──
+              Container(
+                key: const ValueKey('log-expense-pinned-bottom-dock'),
+                decoration: const BoxDecoration(
+                  color: PlanoraColors.surface,
+                  border: Border(
+                    top: BorderSide(color: PlanoraColors.border),
                   ),
                 ),
-              ),
-              // Pinned Save CTA Footer
-              Container(
-                color: PlanoraColors.surface,
                 child: SafeArea(
                   top: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
-                    child: _buildSaveCtaButton(
-                      isEdit: isEdit,
-                      strictFxRate: strictFxRate,
-                      fxRateTimestamp: fxBundle?.fetchedAt,
-                      fxBlocked: fxLoading || fxUnavailable,
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (!isKeyboardOpen) ...[
+                          _CalculatorKeypad(onTap: _onKeypadTap),
+                          const SizedBox(height: 4),
+                        ],
+                        _buildSaveCtaButton(
+                          isEdit: isEdit,
+                          strictFxRate: strictFxRate,
+                          fxRateTimestamp: fxBundle?.fetchedAt,
+                          fxBlocked: fxLoading || fxUnavailable,
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -2042,7 +1979,7 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
     );
   }
 
-  Widget _buildKeypadPaneBody() {
+  Widget _buildMiddleExpenseDetails() {
     final currentMember = widget.trip.members[_paidBy];
     final initials = currentMember?.initials ?? 'ME';
     final tripStops =
@@ -2051,12 +1988,10 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
         tripStops.isNotEmpty &&
         !tripStops.any((s) => s.id == _activityId);
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
                 // Full-width optional Link to Place selector
                 if (tripStops.isNotEmpty || _activityName != null) ...[
                   InkWell(
@@ -2281,26 +2216,18 @@ class _LogExpenseFormPageState extends ConsumerState<_LogExpenseFormPage> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 10),
-
                 // Inline error message
                 if (_error != null) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      _error!,
-                      style: PlanoraTypography.bodySmall.copyWith(
-                        color: PlanoraColors.danger,
-                        fontWeight: FontWeight.w600,
-                      ),
+                  const SizedBox(height: 10),
+                  Text(
+                    _error!,
+                    style: PlanoraTypography.bodySmall.copyWith(
+                      color: PlanoraColors.danger,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ],
-
-                // Full 4x4 Calculator Keypad (1-9, 0, ., AC, DEL, +, -, =)
-                _CalculatorKeypad(onTap: _onKeypadTap),
-        ],
-      ),
+      ],
     );
   }
 

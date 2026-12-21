@@ -2459,6 +2459,7 @@ class _AskAiEmptyState extends StatelessWidget {
                   style: PlanoraTypography.headlineLarge,
                 ),
                 const SizedBox(height: 8),
+                /** 
                 Text(
                   'I can help you discover travel inspiration, nearby attractions, exciting activities, and personalized itineraries.',
                   textAlign: TextAlign.center,
@@ -2466,6 +2467,7 @@ class _AskAiEmptyState extends StatelessWidget {
                     color: PlanoraColors.inkSecondary,
                   ),
                 ),
+                */
                 const SizedBox(height: 20),
                 Wrap(
                   alignment: WrapAlignment.center,
