@@ -4,12 +4,19 @@ import 'dart:typed_data';
 import 'package:web/web.dart' as web;
 import 'planora_image_picker.dart';
 
-// Keep a strong module-level reference to the active DOM-attached <input>
-// so iOS Safari WebKit never garbage-collects it or drops the `change` event
-// while the native Photo Library or Camera sheet is presented.
+// Keep strong module-level references strictly for the SINGLE active picker
+// session so iOS Safari WebKit never garbage-collects the <input> while the
+// native Photo Library / Camera sheet is open, while guaranteeing every new
+// session cleanly invalidates and wipes any prior DOM node, timers, and listeners.
+int _sessionSeq = 0;
+int _activeSessionId = 0;
 web.HTMLInputElement? _activeInput;
 Completer<PickedImageData?>? _activeCompleter;
+JSFunction? _activeChangeListener;
+JSFunction? _activeCancelListener;
 JSFunction? _activeFocusListener;
+JSFunction? _activeVisibilityListener;
+Timer? _activeDismissTimer;
 
 /// Flutter Web Photo Library picker: opens native image chooser synchronously
 /// within the caller's tap gesture (`capture` omitted so Photo Library opens).
@@ -24,22 +31,55 @@ Future<PickedImageData?> captureImagePlatform() {
   return _launchWebFileInput(useCameraCapture: true);
 }
 
+void _clearInputValueSafe(web.HTMLInputElement input) {
+  try {
+    input.value = '';
+  } catch (_) {
+    // Ignore browser security exceptions if node is already detached.
+  }
+}
+
 void _cleanupActiveInput() {
+  _activeDismissTimer?.cancel();
+  _activeDismissTimer = null;
+
   if (_activeFocusListener != null) {
     web.window.removeEventListener('focus', _activeFocusListener!);
     _activeFocusListener = null;
   }
+  if (_activeVisibilityListener != null) {
+    web.document.removeEventListener(
+      'visibilitychange',
+      _activeVisibilityListener!,
+    );
+    _activeVisibilityListener = null;
+  }
+
   final existing = _activeInput;
   _activeInput = null;
-  if (existing != null && existing.parentNode != null) {
-    existing.remove();
+  if (existing != null) {
+    if (_activeChangeListener != null) {
+      existing.removeEventListener('change', _activeChangeListener!);
+    }
+    if (_activeCancelListener != null) {
+      existing.removeEventListener('cancel', _activeCancelListener!);
+    }
+    _clearInputValueSafe(existing);
+    if (existing.parentNode != null) {
+      existing.remove();
+    }
   }
+  _activeChangeListener = null;
+  _activeCancelListener = null;
 }
 
 Future<PickedImageData?> _launchWebFileInput({
   required bool useCameraCapture,
 }) {
-  // Cancel any superseded picker cleanly so the previous awaiter never leaks.
+  // Invalidate and clean up any previous picker session before opening a new
+  // one so stale files, timers, or late callbacks can NEVER leak across opens.
+  final sessionId = ++_sessionSeq;
+  _activeSessionId = sessionId;
   final staleCompleter = _activeCompleter;
   _cleanupActiveInput();
   if (staleCompleter != null && !staleCompleter.isCompleted) {
@@ -49,10 +89,12 @@ Future<PickedImageData?> _launchWebFileInput({
   final completer = Completer<PickedImageData?>();
   _activeCompleter = completer;
 
+  // Always allocate a brand-new, reset <input type="file"> element per session.
   final input = web.document.createElement('input') as web.HTMLInputElement;
   input.type = 'file';
   input.accept = 'image/*';
   input.multiple = false;
+  _clearInputValueSafe(input);
   if (useCameraCapture) {
     input.setAttribute('capture', 'environment');
   }
@@ -71,88 +113,149 @@ Future<PickedImageData?> _launchWebFileInput({
   web.document.body?.append(input);
   _activeInput = input;
 
-  var fileSelected = false;
+  var selectionAccepted = false;
+  var cancelled = false;
+
+  bool isStale() =>
+      cancelled || sessionId != _activeSessionId || completer.isCompleted;
 
   void finish(PickedImageData? data) {
-    if (_activeCompleter == completer) {
+    if (sessionId == _activeSessionId) {
       _cleanupActiveInput();
-      _activeCompleter = null;
+      if (_activeCompleter == completer) {
+        _activeCompleter = null;
+      }
+    } else {
+      _clearInputValueSafe(input);
+      if (input.parentNode != null) {
+        input.remove();
+      }
     }
     if (!completer.isCompleted) {
-      completer.complete(data);
+      completer.complete(PlanoraImagePicker.sanitizePickedImage(data));
     }
   }
 
   void fail(Object error) {
-    if (_activeCompleter == completer) {
+    if (sessionId == _activeSessionId) {
       _cleanupActiveInput();
-      _activeCompleter = null;
+      if (_activeCompleter == completer) {
+        _activeCompleter = null;
+      }
+    } else {
+      _clearInputValueSafe(input);
+      if (input.parentNode != null) {
+        input.remove();
+      }
     }
     if (!completer.isCompleted) {
       completer.completeError(error);
     }
   }
 
-  input.addEventListener(
-    'change',
-    (web.Event _) {
-      fileSelected = true;
+  void scheduleDismissCheck() {
+    if (isStale() || selectionAccepted) return;
+    _activeDismissTimer?.cancel();
+    // Generous grace period so iCloud/HEIC transfers on iOS Safari still fire
+    // `change`, while empty dismissals / deselections resolve cleanly to `null`.
+    _activeDismissTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (isStale() || selectionAccepted) return;
       final files = input.files;
-      if (files == null || files.length == 0) {
-        finish(null);
-        return;
-      }
-      final file = files.item(0);
-      if (file == null) {
-        finish(null);
-        return;
-      }
-      unawaited(
-        _decodeNormalizeWebFile(file).then(
-          (data) {
-            if (data == null) {
-              finish(null);
-              return;
-            }
-            final validationErr = PlanoraImagePicker.validateImage(data);
-            if (validationErr != null) {
-              fail(Exception(validationErr));
-              return;
-            }
-            finish(data);
-          },
-          onError: (Object err) => fail(err),
-        ),
+      final firstFile =
+          (files != null && files.length > 0) ? files.item(0) : null;
+      final valid = PlanoraImagePicker.isValidWebSelection(
+        fileCount: files?.length ?? 0,
+        firstFileSize: firstFile?.size,
+        inputValue: input.value,
       );
-    }.toJS,
-  );
-
-  input.addEventListener(
-    'cancel',
-    ((web.Event _) {
-      if (!fileSelected) {
-        finish(null);
-      }
-    }).toJS,
-  );
-
-  // Older iOS Safari builds do not fire `cancel` when the user dismisses the
-  // Photo Library / Camera sheet. Listen for `window.focus` with a generous
-  // grace period (so iCloud/HEIC transfers still trigger `change`), then clean
-  // up only if no file was selected.
-  final focusHandler = (web.Event _) {
-    Timer(const Duration(milliseconds: 1400), () {
-      if (completer.isCompleted || fileSelected) return;
-      final files = input.files;
-      if (files == null || files.length == 0) {
+      if (!valid) {
+        cancelled = true;
+        _clearInputValueSafe(input);
         finish(null);
       }
     });
-  }.toJS;
+  }
+
+  final changeListener = ((web.Event _) {
+    if (isStale()) return;
+
+    final files = input.files;
+    final fileCount = files?.length ?? 0;
+    final file = (files != null && fileCount > 0) ? files.item(0) : null;
+
+    // Treat 0 selected items (e.g. Deselect All -> Confirm), 0-byte ghost
+    // entries, or cleared input value strictly as "no photo selected".
+    if (file == null ||
+        !PlanoraImagePicker.isValidWebSelection(
+          fileCount: fileCount,
+          firstFileSize: file.size,
+          inputValue: input.value,
+        )) {
+      cancelled = true;
+      _clearInputValueSafe(input);
+      finish(null);
+      return;
+    }
+
+    selectionAccepted = true;
+    _activeDismissTimer?.cancel();
+    _activeDismissTimer = null;
+
+    unawaited(
+      _decodeNormalizeWebFile(file).then(
+        (data) {
+          if (isStale()) return;
+          final sanitized = PlanoraImagePicker.sanitizePickedImage(data);
+          if (sanitized == null) {
+            finish(null);
+            return;
+          }
+          final validationErr = PlanoraImagePicker.validateImage(sanitized);
+          if (validationErr != null) {
+            fail(Exception(validationErr));
+            return;
+          }
+          finish(sanitized);
+        },
+        onError: (Object err) {
+          if (isStale()) return;
+          fail(err);
+        },
+      ),
+    );
+  }).toJS;
+  _activeChangeListener = changeListener;
+  input.addEventListener('change', changeListener);
+
+  final cancelListener = ((web.Event _) {
+    if (sessionId != _activeSessionId || completer.isCompleted) return;
+    cancelled = true;
+    _clearInputValueSafe(input);
+    finish(null);
+  }).toJS;
+  _activeCancelListener = cancelListener;
+  input.addEventListener('cancel', cancelListener);
+
+  // Older & mobile Safari builds may not fire `cancel` reliably when the
+  // native Photo Library / Camera sheet is dismissed or cleared. Listen to both
+  // `window.focus` and `document.visibilitychange` (`visible`) to resolve `null`.
+  final focusHandler = ((web.Event _) {
+    scheduleDismissCheck();
+  }).toJS;
   _activeFocusListener = focusHandler;
   web.window.addEventListener('focus', focusHandler);
 
-  // Invoke synchronously inside the caller's user gesture!
+  final visibilityHandler = ((web.Event _) {
+    if (web.document.visibilityState == 'visible') {
+      scheduleDismissCheck();
+    }
+  }).toJS;
+  _activeVisibilityListener = visibilityHandler;
+  web.document.addEventListener('visibilitychange', visibilityHandler);
+
+  // Clear value immediately prior to click and invoke synchronously inside
+  // the caller's user tap gesture so iOS Safari preserves transient activation.
+  _clearInputValueSafe(input);
   input.click();
   return completer.future;
 }
@@ -167,6 +270,7 @@ Future<PickedImageData?> _launchWebFileInput({
 /// - Safely falls back to raw `FileReader.readAsArrayBuffer` if canvas decode
 ///   is unavailable.
 Future<PickedImageData?> _decodeNormalizeWebFile(web.File file) async {
+  if (file.size <= 0) return null;
   final origName = file.name.trim().isNotEmpty ? file.name.trim() : 'photo.jpg';
   final origMime = _resolveMimeType(file.type, origName);
   final needsTranscode = origMime == 'image/heic' ||

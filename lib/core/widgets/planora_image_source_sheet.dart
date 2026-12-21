@@ -19,6 +19,7 @@ Future<PickedImageData?> showPlanoraImageSourceSheet(
   String? subtitle,
 }) async {
   Future<PickedImageData?>? pendingPick;
+  var optionChosen = false;
 
   await showModalBottomSheet<void>(
     context: context,
@@ -63,6 +64,8 @@ Future<PickedImageData?> showPlanoraImageSourceSheet(
               title: 'Photo Library',
               subtitle: 'Choose an existing photo from your device',
               onTap: () {
+                if (optionChosen) return;
+                optionChosen = true;
                 // Trigger synchronously inside the tap gesture for iOS Safari!
                 pendingPick = PlanoraImagePicker.pickFromSource(
                   PlanoraImageSource.photoLibrary,
@@ -77,6 +80,8 @@ Future<PickedImageData?> showPlanoraImageSourceSheet(
               title: 'Take Photo',
               subtitle: 'Open your camera to capture a new photo',
               onTap: () {
+                if (optionChosen) return;
+                optionChosen = true;
                 // Trigger synchronously inside the tap gesture for iOS Safari!
                 pendingPick = PlanoraImagePicker.pickFromSource(
                   PlanoraImageSource.camera,
@@ -91,8 +96,9 @@ Future<PickedImageData?> showPlanoraImageSourceSheet(
   );
 
   final future = pendingPick;
+  pendingPick = null;
   if (future == null) return null;
-  final picked = await future;
+  final picked = PlanoraImagePicker.sanitizePickedImage(await future);
   if (picked == null) return null;
   final err = PlanoraImagePicker.validateImage(picked);
   if (err != null) {

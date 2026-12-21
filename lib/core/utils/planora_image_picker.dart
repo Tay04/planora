@@ -76,18 +76,40 @@ abstract final class PlanoraImagePicker {
     };
   }
 
-  static Future<PickedImageData?> pickImage() {
-    if (debugPickImageOverride != null) {
-      return debugPickImageOverride!();
-    }
-    return impl.pickImagePlatform();
+  static Future<PickedImageData?> pickImage() async {
+    final picked = debugPickImageOverride != null
+        ? await debugPickImageOverride!()
+        : await impl.pickImagePlatform();
+    return sanitizePickedImage(picked);
   }
 
-  static Future<PickedImageData?> captureImage() {
-    if (debugCaptureImageOverride != null) {
-      return debugCaptureImageOverride!();
-    }
-    return impl.captureImagePlatform();
+  static Future<PickedImageData?> captureImage() async {
+    final picked = debugCaptureImageOverride != null
+        ? await debugCaptureImageOverride!()
+        : await impl.captureImagePlatform();
+    return sanitizePickedImage(picked);
+  }
+
+  /// Normalizes empty / cancelled picker results to `null` so no caller ever
+  /// receives a 0-byte or stale selection.
+  static PickedImageData? sanitizePickedImage(PickedImageData? image) {
+    if (image == null || image.bytes.isEmpty) return null;
+    return image;
+  }
+
+  /// Validates raw HTML `<input type="file">` state on Web (especially iPhone
+  /// Safari PHPicker). Returns `false` when the user deselected all items
+  /// ("0 Items Selected"), cancelled, or WebKit left a 0-byte / empty-value
+  /// ghost reference.
+  static bool isValidWebSelection({
+    required int fileCount,
+    required int? firstFileSize,
+    required String inputValue,
+  }) {
+    if (fileCount <= 0) return false;
+    if (firstFileSize == null || firstFileSize <= 0) return false;
+    if (inputValue.trim().isEmpty) return false;
+    return true;
   }
 
   /// Validates that an image is non-empty, <= 8 MB, and a supported format.

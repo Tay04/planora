@@ -41,6 +41,9 @@ Future<PickedImageData?> pickImagePlatform() async {
     return _pickViaMethodChannel();
   } on PlatformException catch (e) {
     final code = e.code.toLowerCase();
+    if (code.contains('cancel') || code.contains('already_active')) {
+      return null;
+    }
     if (code.contains('photo_access_denied') || code.contains('permission')) {
       throw Exception(
         'Photo library access was denied. Please enable Photos permission in your device Settings.',
@@ -78,6 +81,9 @@ Future<PickedImageData?> captureImagePlatform() async {
     return _captureViaMethodChannel();
   } on PlatformException catch (e) {
     final code = e.code.toLowerCase();
+    if (code.contains('cancel') || code.contains('already_active')) {
+      return null;
+    }
     if (code.contains('camera_access_denied') || code.contains('permission')) {
       throw const PlanoraCameraException(
         PlanoraCameraErrorType.permissionDenied,
