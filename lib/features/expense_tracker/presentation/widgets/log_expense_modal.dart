@@ -37,8 +37,6 @@ IconData expenseCategoryIcon(String category) {
       return LucideIcons.ticket;
     case 'Activities':
       return LucideIcons.compass;
-    case 'Pre-Trip':
-      return LucideIcons.luggage;
     case 'Other':
     default:
       return LucideIcons.wallet;
@@ -105,7 +103,6 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
   String? _activityCategory;
   String? _activityDate;
   ReferencePriceSnapshot? _referenceSnapshot;
-  bool _isPreTrip = false;
   final Map<String, TextEditingController> _exactControllers = {};
   final Map<String, FocusNode> _exactFocusNodes = {};
   final Map<String, GlobalKey> _exactRowKeys = {};
@@ -199,16 +196,7 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     return null;
   }
 
-  bool get _allowsPreTripDate => _isPreTrip || _category == 'Pre-Trip';
-
-  DateTime? get _minAllowedPaymentDate {
-    final minTrip = _minTripDate;
-    if (minTrip == null) return null;
-    if (_allowsPreTripDate) {
-      return DateTime(minTrip.year - 1, minTrip.month, minTrip.day);
-    }
-    return minTrip;
-  }
+  DateTime? get _minAllowedPaymentDate => _minTripDate;
 
   bool _isWithinTripBounds(DateTime dt) {
     final d = _dateOnly(dt);
@@ -272,8 +260,9 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     _amountInput = e != null
         ? (e.amountMinor / 100.0).toStringAsFixed(2)
         : (widget.initialAmountInput ?? '0');
-    _category =
-        e?.category ?? widget.initialCategory ?? linkedExpenseCat ?? 'Food';
+    _category = normalizeExpenseCategory(
+      e?.category ?? widget.initialCategory ?? linkedExpenseCat ?? 'Food',
+    );
     _currency = e?.currency ??
         widget.initialCurrency ??
         linkedLocalCurrency ??
@@ -297,14 +286,7 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
 
     final rawInitialDate =
         e?.effectivePaymentDate ?? widget.initialSpentAt ?? linkedStopDate;
-    _isPreTrip = e?.isPreTrip ??
-        (_category == 'Pre-Trip' ||
-            (rawInitialDate != null &&
-                _minTripDate != null &&
-                _dateOnly(rawInitialDate).isBefore(_minTripDate!)));
-    _spentAt = _allowsPreTripDate && rawInitialDate != null
-        ? rawInitialDate
-        : _clampToTripBounds(rawInitialDate ?? DateTime.now());
+    _spentAt = _clampToTripBounds(rawInitialDate ?? DateTime.now());
     _receiptUrl = e?.receiptUrl ?? widget.initialReceiptUrl;
     _participants = Set<String>.from(
       e?.participants ??
@@ -461,11 +443,9 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
       initialDate: _dateOnly(safeInitial),
       firstDate: minDate,
       lastDate: maxDate,
-      helpText: _allowsPreTripDate && _minTripDate != null
-          ? 'Actual payment date (Pre-Trip allowed before ${DateFormat('MMM d, yyyy').format(_minTripDate!)})'
-          : (_minTripDate != null && _maxTripDate != null
-              ? 'Trip dates: ${DateFormat('MMM d').format(_minTripDate!)} – ${DateFormat('MMM d, yyyy').format(_maxTripDate!)}'
-              : null),
+      helpText: _minTripDate != null && _maxTripDate != null
+          ? 'Trip dates: ${DateFormat('MMM d').format(_minTripDate!)} – ${DateFormat('MMM d, yyyy').format(_maxTripDate!)}'
+          : null,
     );
     if (picked != null && mounted) {
       if (!_isWithinTripBounds(picked)) {
@@ -481,9 +461,6 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
           _spentAt.hour,
           _spentAt.minute,
         );
-        if (_minTripDate != null && _dateOnly(picked).isBefore(_minTripDate!)) {
-          _isPreTrip = true;
-        }
       });
     }
   }
@@ -658,9 +635,7 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
       if (_titleCtrl.text.trim().isEmpty) {
         _titleCtrl.text = stop.title;
       }
-      if (!_allowsPreTripDate) {
-        _category = mappedCat;
-      }
+      _category = mappedCat;
       if (stop.pricing?.currency != null &&
           stop.pricing!.currency!.trim().length >= 3 &&
           widget.existing == null) {
@@ -916,14 +891,12 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
           final d = _dateOnly(parsed);
           final minTrip = _minTripDate;
           final maxTrip = _maxTripDate;
-          if (maxTrip != null && d.isAfter(maxTrip)) {
+          if ((minTrip != null && d.isBefore(minTrip)) ||
+              (maxTrip != null && d.isAfter(maxTrip))) {
             dateNotice =
-                'Receipt date (${DateFormat('MMM d, yyyy').format(d)}) is after this trip. Please confirm the expense date.';
+                'Receipt date (${DateFormat('MMM d, yyyy').format(d)}) is outside this trip\'s dates. Please confirm the expense date.';
           } else {
             detectedDate = parsed;
-            if (minTrip != null && d.isBefore(minTrip)) {
-              _isPreTrip = true;
-            }
           }
         }
       }
@@ -946,8 +919,9 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
         if (kExpenseCurrencies.contains(detCur)) {
           _currency = detCur;
         }
-        if (kExpenseCategories.contains(scanned.category)) {
-          _category = scanned.category;
+        final normalizedCat = normalizeExpenseCategory(scanned.category);
+        if (kExpenseCategories.contains(normalizedCat)) {
+          _category = normalizedCat;
         }
         if (detectedDate != null) {
           _spentAt = detectedDate;
@@ -1153,13 +1127,10 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
       }
 
       final repo = ref.read(expenseRepositoryProvider);
-      final effectivePreTrip = _isPreTrip ||
-          _category == 'Pre-Trip' ||
-          (_minTripDate != null && _dateOnly(_spentAt).isBefore(_minTripDate!));
       final item = ExpenseItem(
         id: widget.existing?.id ?? '',
         title: title,
-        category: _category,
+        category: normalizeExpenseCategory(_category),
         amountMinor: amountMinor,
         currency: _currency,
         baseAmountMinor: settledAmountMinor,
@@ -1181,7 +1152,6 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
         activityCategory: _activityCategory,
         activityDate: _activityDate,
         actualPaymentDate: _spentAt,
-        isPreTrip: effectivePreTrip,
         referencePriceSnapshot: _referenceSnapshot,
       );
 
@@ -1963,6 +1933,78 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
     );
   }
 
+  Widget _buildCategoryPillGrid() {
+    final topRow = kExpenseCategories.take(4).toList();
+    final bottomRow = kExpenseCategories.skip(4).toList();
+
+    Widget buildRow(List<String> cats) {
+      return Row(
+        children: [
+          for (var i = 0; i < cats.length; i++) ...[
+            if (i > 0) const SizedBox(width: 8),
+            Expanded(child: _buildCategoryPill(cats[i])),
+          ],
+        ],
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        buildRow(topRow),
+        if (bottomRow.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          buildRow(bottomRow),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildCategoryPill(String cat) {
+    final selected = _category == cat;
+    return InkWell(
+      key: ValueKey('expense-cat-$cat'),
+      borderRadius: BorderRadius.circular(20),
+      onTap: () => setState(() => _category = cat),
+      child: AnimatedContainer(
+        duration: PlanoraDurations.fast,
+        height: 54,
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected ? PlanoraColors.accentSoft : PlanoraColors.canvas,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: selected ? PlanoraColors.accent : PlanoraColors.border,
+            width: selected ? 1.4 : 1,
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Image.asset(
+              PlanoraAssets.expenseCategoryAsset(cat),
+              width: 22,
+              height: 22,
+              fit: BoxFit.contain,
+            ),
+            const SizedBox(height: 3),
+            Text(
+              cat,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: PlanoraTypography.labelLarge.copyWith(
+                fontSize: 11,
+                color: selected
+                    ? PlanoraColors.accentInk
+                    : PlanoraColors.inkPrimary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildKeypadPaneBody() {
     final currentMember = widget.trip.members[_paidBy];
     final initials = currentMember?.initials ?? 'ME';
@@ -1978,275 +2020,91 @@ class _LogExpenseModalState extends ConsumerState<LogExpenseModal> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-                // Optional Link to Place selector + Pre-Trip payment toggle
+                // Full-width optional Link to Place selector
                 if (tripStops.isNotEmpty || _activityName != null) ...[
-                  Row(
-                    children: [
-                      Expanded(
-                        child: InkWell(
-                          key: const ValueKey('log-expense-link-place-btn'),
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: tripStops.isEmpty
-                              ? null
-                              : () => _openLinkPlacePicker(tripStops),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _activityName != null
-                                  ? PlanoraColors.accentSoft.withValues(alpha: 0.65)
-                                  : PlanoraColors.surfaceSecondary,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: _activityName != null
-                                    ? PlanoraColors.accentBorder
-                                    : PlanoraColors.border,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  LucideIcons.mapPin,
-                                  size: 13.5,
-                                  color: _activityName != null
-                                      ? PlanoraColors.accentInk
-                                      : PlanoraColors.inkMuted,
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    _activityName != null
-                                        ? (linkedStopMissing
-                                            ? '${_activityName!} (Removed from plan)'
-                                            : _activityName!)
-                                        : 'Link to Place (Optional)',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: PlanoraTypography.labelLarge.copyWith(
-                                      fontSize: 12,
-                                      color: _activityName != null
-                                          ? PlanoraColors.accentInk
-                                          : PlanoraColors.inkSecondary,
-                                    ),
-                                  ),
-                                ),
-                                if (_activityName != null)
-                                  InkWell(
-                                    key: const ValueKey('log-expense-unlink-place-btn'),
-                                    onTap: () => setState(() {
-                                      _activityId = null;
-                                      _activityName = null;
-                                      _activityCategory = null;
-                                      _activityDate = null;
-                                      _referenceSnapshot = null;
-                                    }),
-                                    child: const Padding(
-                                      padding: EdgeInsets.only(left: 4),
-                                      child: Icon(
-                                        LucideIcons.x,
-                                        size: 14,
-                                        color: PlanoraColors.inkMuted,
-                                      ),
-                                    ),
-                                  )
-                                else
-                                  const Icon(
-                                    LucideIcons.chevronDown,
-                                    size: 14,
-                                    color: PlanoraColors.inkMuted,
-                                  ),
-                              ],
-                            ),
-                          ),
+                  InkWell(
+                    key: const ValueKey('log-expense-link-place-btn'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: tripStops.isEmpty
+                        ? null
+                        : () => _openLinkPlacePicker(tripStops),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _activityName != null
+                            ? PlanoraColors.accentSoft.withValues(alpha: 0.65)
+                            : PlanoraColors.surfaceSecondary,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: _activityName != null
+                              ? PlanoraColors.accentBorder
+                              : PlanoraColors.border,
                         ),
                       ),
-                      if (!widget.trip.isFlexible && _minTripDate != null) ...[
-                        const SizedBox(width: 8),
-                        InkWell(
-                          key: const ValueKey('log-expense-pretrip-toggle'),
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () {
-                            setState(() {
-                              _isPreTrip = !_isPreTrip;
-                              _error = null;
-                              if (!_isPreTrip && _category != 'Pre-Trip') {
-                                _spentAt = _clampToTripBounds(_spentAt);
-                              }
-                            });
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _allowsPreTripDate
-                                  ? PlanoraColors.ochreSoft
-                                  : PlanoraColors.surfaceSecondary,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: _allowsPreTripDate
-                                    ? PlanoraColors.ochre.withValues(alpha: 0.45)
-                                    : PlanoraColors.border,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  LucideIcons.luggage,
-                                  size: 13,
-                                  color: _allowsPreTripDate
-                                      ? PlanoraColors.ochreInk
-                                      : PlanoraColors.inkMuted,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  'Pre-Trip',
-                                  style: PlanoraTypography.labelLarge.copyWith(
-                                    fontSize: 11.5,
-                                    color: _allowsPreTripDate
-                                        ? PlanoraColors.ochreInk
-                                        : PlanoraColors.inkSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            LucideIcons.mapPin,
+                            size: 14,
+                            color: _activityName != null
+                                ? PlanoraColors.accentInk
+                                : PlanoraColors.inkMuted,
                           ),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                ] else if (!widget.trip.isFlexible && _minTripDate != null) ...[
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: InkWell(
-                      key: const ValueKey('log-expense-pretrip-toggle'),
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: () {
-                        setState(() {
-                          _isPreTrip = !_isPreTrip;
-                          _error = null;
-                          if (!_isPreTrip && _category != 'Pre-Trip') {
-                            _spentAt = _clampToTripBounds(_spentAt);
-                          }
-                        });
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _allowsPreTripDate
-                              ? PlanoraColors.ochreSoft
-                              : PlanoraColors.surfaceSecondary,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: _allowsPreTripDate
-                                ? PlanoraColors.ochre.withValues(alpha: 0.45)
-                                : PlanoraColors.border,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              LucideIcons.luggage,
-                              size: 13,
-                              color: _allowsPreTripDate
-                                  ? PlanoraColors.ochreInk
-                                  : PlanoraColors.inkMuted,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              'Pre-Trip Payment',
-                              style: PlanoraTypography.labelLarge.copyWith(
-                                fontSize: 11.5,
-                                color: _allowsPreTripDate
-                                    ? PlanoraColors.ochreInk
-                                    : PlanoraColors.inkSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                // 2x4 Category Pill Grid (unified Lucide icons)
-                GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: kExpenseCategories.length,
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 4,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
-                    childAspectRatio: 1.55,
-                  ),
-                  itemBuilder: (context, idx) {
-                    final cat = kExpenseCategories[idx];
-                    final selected = _category == cat;
-                    return InkWell(
-                      key: ValueKey('expense-cat-$cat'),
-                      borderRadius: BorderRadius.circular(20),
-                      onTap: () => setState(() {
-                        _category = cat;
-                        if (cat == 'Pre-Trip') {
-                          _isPreTrip = true;
-                          _error = null;
-                        }
-                      }),
-                      child: AnimatedContainer(
-                        duration: PlanoraDurations.fast,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? PlanoraColors.accentSoft
-                              : PlanoraColors.canvas,
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                            color: selected
-                                ? PlanoraColors.accent
-                                : PlanoraColors.border,
-                            width: selected ? 1.4 : 1,
-                          ),
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Image.asset(
-                              PlanoraAssets.expenseCategoryAsset(cat),
-                              width: 22,
-                              height: 22,
-                              fit: BoxFit.contain,
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              cat,
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _activityName != null
+                                  ? (linkedStopMissing
+                                      ? '${_activityName!} (Removed from plan)'
+                                      : _activityName!)
+                                  : 'Link to Place (Optional)',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: PlanoraTypography.labelLarge.copyWith(
-                                fontSize: 11,
-                                color: selected
+                                fontSize: 12,
+                                color: _activityName != null
                                     ? PlanoraColors.accentInk
-                                    : PlanoraColors.inkPrimary,
+                                    : PlanoraColors.inkSecondary,
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                          if (_activityName != null)
+                            InkWell(
+                              key: const ValueKey('log-expense-unlink-place-btn'),
+                              onTap: () => setState(() {
+                                _activityId = null;
+                                _activityName = null;
+                                _activityCategory = null;
+                                _activityDate = null;
+                                _referenceSnapshot = null;
+                              }),
+                              child: const Padding(
+                                padding: EdgeInsets.only(left: 4),
+                                child: Icon(
+                                  LucideIcons.x,
+                                  size: 14,
+                                  color: PlanoraColors.inkMuted,
+                                ),
+                              ),
+                            )
+                          else
+                            const Icon(
+                              LucideIcons.chevronDown,
+                              size: 14,
+                              color: PlanoraColors.inkMuted,
+                            ),
+                        ],
                       ),
-                    );
-                  },
-                ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                // Balanced 2-row Category Pill Layout (4 top + 3 bottom)
+                _buildCategoryPillGrid(),
                 const SizedBox(height: 12),
 
                 // Participants Row (Group Trips) + Date Pill

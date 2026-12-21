@@ -2231,11 +2231,6 @@ class _ExpenseListTile extends StatelessWidget {
                                   label: item.category,
                                   tone: PlanoraTagTone.neutral,
                                 ),
-                                if (item.isPreTrip)
-                                  const PlanoraStatusTag(
-                                    label: 'PRE-TRIP',
-                                    tone: PlanoraTagTone.ochre,
-                                  ),
                                 if (item.receiptUrl != null &&
                                     item.receiptUrl!.trim().isNotEmpty)
                                   const Tooltip(
@@ -2295,11 +2290,6 @@ class _ExpenseListTile extends StatelessWidget {
                           label: item.category,
                           tone: PlanoraTagTone.neutral,
                         ),
-                        if (item.isPreTrip)
-                          const PlanoraStatusTag(
-                            label: 'PRE-TRIP',
-                            tone: PlanoraTagTone.ochre,
-                          ),
                         if (item.receiptUrl != null &&
                             item.receiptUrl!.trim().isNotEmpty)
                           const Icon(

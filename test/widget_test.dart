@@ -6312,7 +6312,7 @@ void main() {
   });
 
   testWidgets(
-      'Expense Module Upgrade: Budget Card, Transactions/Planned Costs tabs, Smart Log Expense, Pre-Trip Date, Multi-Expense Place Link, Stop Deletion History Preservation, Reference vs Actual & Zero DeepSeek Calls',
+      'Expense Module Upgrade: Budget Card, Transactions/Planned Costs tabs, Smart Log Expense, Multi-Expense Place Link, Stop Deletion History Preservation, Reference vs Actual & Zero DeepSeek Calls',
       (tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
@@ -6557,9 +6557,10 @@ void main() {
         .controller;
     expect(titleCtrl?.text, 'National Museum of Singapore');
 
-    // Toggle Pre-Trip payment & enter actual amount 30 (Equal split of 2 -> My Share S$15 vs S$20 ref!)
-    await tester.tap(find.byKey(const ValueKey('log-expense-pretrip-toggle')));
-    await tester.pumpAndSettle();
+    // Pre-Trip toggle & category are completely removed; enter actual amount 30
+    // (Equal split of 2 -> My Share S$15 vs S$20 ref!)
+    expect(find.byKey(const ValueKey('log-expense-pretrip-toggle')), findsNothing);
+    expect(find.byKey(const ValueKey('expense-cat-Pre-Trip')), findsNothing);
     await tester.tap(find.byKey(const ValueKey('keypad-3')));
     await tester.tap(find.byKey(const ValueKey('keypad-0')));
     await tester.pumpAndSettle();
@@ -6594,7 +6595,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('2 expenses logged'), findsOneWidget);
-    expect(find.text('PRE-TRIP'), findsOneWidget);
+    expect(find.text('PRE-TRIP'), findsNothing);
     // Close bottom sheet
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
@@ -6732,7 +6733,6 @@ void main() {
       visibility: ExpenseVisibility.group,
       spentAt: DateTime(2026, 12, 1),
       actualPaymentDate: DateTime(2026, 12, 1),
-      isPreTrip: true,
       createdBy: kTestUid,
     );
     expect((longTitleExpense.toMap()['title'] as String).length, lessThanOrEqualTo(120));

@@ -125,7 +125,6 @@ abstract final class PlanoraAssets {
       'stay' || 'hotel' || 'lodging' => expenseHotel,
       'shopping' => expenseShopping,
       'activities' || 'activity' || 'tickets' => expenseActivity,
-      'pre-trip' => icCalendar,
       _ => expenseOthers,
     };
   }

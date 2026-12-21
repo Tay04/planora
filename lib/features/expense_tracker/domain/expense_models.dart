@@ -8,9 +8,23 @@ const List<String> kExpenseCategories = [
   'Shopping',
   'Tickets',
   'Activities',
-  'Pre-Trip',
   'Other',
 ];
+
+/// Normalizes legacy or removed expense categories (e.g. `Pre-Trip`) to `'Other'`
+/// so historical expense records preserve their amounts, splits, and metadata.
+String normalizeExpenseCategory(String? raw) {
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isEmpty) return 'Other';
+  final lower = trimmed.toLowerCase();
+  if (lower == 'pre-trip' || lower == 'pretrip' || lower == 'pre_trip') {
+    return 'Other';
+  }
+  for (final cat in kExpenseCategories) {
+    if (cat.toLowerCase() == lower) return cat;
+  }
+  return trimmed;
+}
 
 const List<String> kExpenseCurrencies = [
   'SGD',
@@ -314,7 +328,6 @@ class ExpenseItem {
     this.activityCategory,
     this.activityDate,
     this.actualPaymentDate,
-    this.isPreTrip = false,
     this.referencePriceSnapshot,
   });
 
@@ -347,11 +360,8 @@ class ExpenseItem {
   final String? activityDate;
 
   /// Actual payment date (defaults to `spentAt`). Kept independent of
-  /// `activityDate` so pre-trip ticket/hotel bookings retain true payment dates.
+  /// `activityDate` so booked expenses retain their true payment date.
   final DateTime? actualPaymentDate;
-
-  /// True when paid before the trip starts or categorized as `Pre-Trip`.
-  final bool isPreTrip;
 
   /// Immutable reference price snapshot captured at the time of logging.
   final ReferencePriceSnapshot? referencePriceSnapshot;
@@ -463,7 +473,6 @@ class ExpenseItem {
     String? activityCategory,
     String? activityDate,
     DateTime? actualPaymentDate,
-    bool? isPreTrip,
     ReferencePriceSnapshot? referencePriceSnapshot,
   }) {
     return ExpenseItem(
@@ -493,7 +502,6 @@ class ExpenseItem {
       activityDate:
           clearActivityLink ? null : (activityDate ?? this.activityDate),
       actualPaymentDate: actualPaymentDate ?? this.actualPaymentDate,
-      isPreTrip: isPreTrip ?? this.isPreTrip,
       referencePriceSnapshot: clearActivityLink
           ? null
           : (referencePriceSnapshot ?? this.referencePriceSnapshot),
@@ -520,7 +528,7 @@ class ExpenseItem {
     return ExpenseItem(
       id: id,
       title: (map['title'] as String?) ?? 'Expense',
-      category: (map['category'] as String?) ?? 'Other',
+      category: normalizeExpenseCategory(map['category'] as String?),
       amountMinor: (map['amountMinor'] as num?)?.toInt() ?? 0,
       currency: (map['currency'] as String?) ?? 'SGD',
       baseAmountMinor: (map['baseAmountMinor'] as num?)?.toInt() ?? 0,
@@ -540,7 +548,6 @@ class ExpenseItem {
       activityCategory: (map['activityCategory'] as String?)?.trim(),
       activityDate: (map['activityDate'] as String?)?.trim(),
       actualPaymentDate: actualPaymentDate,
-      isPreTrip: (map['isPreTrip'] as bool?) ?? false,
       referencePriceSnapshot: rawSnapshot != null
           ? ReferencePriceSnapshot.fromMap(rawSnapshot)
           : null,
@@ -562,7 +569,8 @@ class ExpenseItem {
   }
 
   Map<String, dynamic> toMap() {
-    final safeCategory = _clampRequired(category, 30, 'Other');
+    final safeCategory =
+        _clampRequired(normalizeExpenseCategory(category), 30, 'Other');
     final safeTitle = _clampRequired(title, 120, safeCategory);
     final safeFxTs = _clampOptional(fxRateTimestamp, 40);
     final safeReceiptUrl = _clampOptional(receiptUrl, 1500);
@@ -596,7 +604,6 @@ class ExpenseItem {
       'activityDate': ?safeActivityDate,
       if (actualPaymentDate != null)
         'actualPaymentDate': Timestamp.fromDate(actualPaymentDate!),
-      if (isPreTrip) 'isPreTrip': true,
       if (referencePriceSnapshot != null)
         'referencePriceSnapshot': referencePriceSnapshot!.toMap(),
     };
@@ -1191,7 +1198,7 @@ abstract final class ExpenseMath {
   /// expenses matching the active scope (`My Spending` or `Shared Spending`):
   /// - Excludes unlinked expenses and unverified / OPTIONAL / UNKNOWN prices.
   /// - Enforces category match (e.g., never compares souvenirs or meals against an
-  ///   attraction's ticket price; allows `Pre-Trip` bookings for `Tickets`/`Activities`/`Stay`).
+  ///   attraction's ticket price).
   /// - Converts foreign reference currencies into [settlementCurrency] using [rateForCurrency];
   ///   skips comparison if no FX rate is available.
   /// - Scales per-person/per-adult/per-ticket units accurately (`1` in My Spending,
@@ -1216,22 +1223,15 @@ abstract final class ExpenseMath {
       final snap = exp.referencePriceSnapshot;
       if (snap == null || snap.isUnavailable || snap.isOptional) continue;
 
-      // Strict condition check: same category (allowing Pre-Trip for Tickets/Activities/Stay)
+      // Strict condition check: same category
       final expectedCat = exp.activityCategory?.trim();
       if (expectedCat != null && expectedCat.isNotEmpty) {
-        final sameCategory = exp.category == expectedCat;
-        final validPreTrip = exp.category == 'Pre-Trip' &&
-            (expectedCat == 'Tickets' ||
-                expectedCat == 'Activities' ||
-                expectedCat == 'Stay');
-        if (!sameCategory && !validPreTrip) continue;
+        if (exp.category != expectedCat) continue;
       }
 
       // Free admission comparison applies only when category matches Tickets/Activities
       if (snap.isFree) {
-        if (exp.category != 'Tickets' &&
-            exp.category != 'Activities' &&
-            exp.category != 'Pre-Trip') {
+        if (exp.category != 'Tickets' && exp.category != 'Activities') {
           continue;
         }
         results.add(

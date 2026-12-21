@@ -28,7 +28,6 @@ const PLANORA_EXPENSE_CATEGORIES = [
   'Shopping',
   'Tickets',
   'Activities',
-  'Pre-Trip',
   'Other',
 ] as const;
 
@@ -226,7 +225,6 @@ function normalizeExpenseCategory(raw: string): string {
   if (/shop|mall|retail|souvenir|clothing|mart|store/.test(lower)) return 'Shopping';
   if (/ticket|museum|entry|pass|admission|park/.test(lower)) return 'Tickets';
   if (/tour|spa|activity|entertainment|concert/.test(lower)) return 'Activities';
-  if (/visa|insurance|sim|esim|luggage/.test(lower)) return 'Pre-Trip';
   return 'Other';
 }
 
@@ -350,7 +348,7 @@ export class Phase4AiToolsService {
   "subtotal": 40.00,
   "tax": 2.50,
   "currency": "ISO 4217 code such as MYR, SGD, JPY, USD, or null if not printed",
-  "category": "One of: Food, Transport, Stay, Shopping, Tickets, Activities, Pre-Trip, Other",
+  "category": "One of: Food, Transport, Stay, Shopping, Tickets, Activities, Other",
   "dateYmd": "YYYY-MM-DD or null if unreadable",
   "items": [{"name": "Item name", "amount": 12.50}],
   "confidence": "high | medium | low",

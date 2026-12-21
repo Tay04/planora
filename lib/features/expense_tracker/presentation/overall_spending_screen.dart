@@ -48,7 +48,6 @@ class _OverallSpendingScreenState extends ConsumerState<OverallSpendingScreen> {
     'Shopping': Color(0xFF6B8E9B),
     'Tickets': Color(0xFFC27C5E),
     'Activities': PlanoraColors.ochre,
-    'Pre-Trip': Color(0xFF5D7A68),
     'Other': PlanoraColors.inkMuted,
   };
 

@@ -283,11 +283,6 @@ class _LinkedPlaceExpensesBody extends StatelessWidget {
                                       label: item.category,
                                       tone: PlanoraTagTone.neutral,
                                     ),
-                                    if (item.isPreTrip)
-                                      const PlanoraStatusTag(
-                                        label: 'PRE-TRIP',
-                                        tone: PlanoraTagTone.ochre,
-                                      ),
                                   ],
                                 ),
                                 const SizedBox(height: 3),

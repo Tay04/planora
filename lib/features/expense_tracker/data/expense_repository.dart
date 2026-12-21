@@ -153,7 +153,8 @@ class FirestoreExpenseRepository implements ExpenseRepository {
     final netDelta = newDelta - oldDelta;
 
     final batch = _firestore.batch();
-    batch.update(_expensesCol(tripId).doc(updated.id), updated.toMap());
+    // Replace document cleanly so legacy removed fields (e.g., isPreTrip) are scrubbed on save.
+    batch.set(_expensesCol(tripId).doc(updated.id), updated.toMap());
     if (netDelta != 0) {
       batch.update(_tripDoc(tripId), {
         'totalSpentMinor': FieldValue.increment(netDelta),

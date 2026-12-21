@@ -371,7 +371,7 @@ service cloud.firestore {
           'paidBy', 'splitMode', 'participants', 'shares',
           'visibility', 'spentAt', 'receiptUrl', 'createdBy',
           'activityId', 'activityName', 'activityCategory', 'activityDate',
-          'actualPaymentDate', 'isPreTrip', 'referencePriceSnapshot'
+          'actualPaymentDate', 'referencePriceSnapshot'
         ])
         && hasRequiredFields([
           'title', 'category', 'amountMinor', 'currency', 'baseAmountMinor',
@@ -398,7 +398,6 @@ service cloud.firestore {
         && (!('activityCategory' in data) || data.activityCategory == null || (data.activityCategory is string && data.activityCategory.size() <= 40))
         && (!('activityDate' in data) || data.activityDate == null || isValidDateYmd(data.activityDate))
         && (!('actualPaymentDate' in data) || data.actualPaymentDate == null || data.actualPaymentDate is timestamp)
-        && (!('isPreTrip' in data) || data.isPreTrip is bool)
         && (!('referencePriceSnapshot' in data) || data.referencePriceSnapshot == null || (
           data.referencePriceSnapshot is map
           && data.referencePriceSnapshot.keys().hasOnly([

@@ -493,7 +493,6 @@ void main() {
         List<String> participants = const ['u1', 'u2'],
         ExpenseSplitMode splitMode = ExpenseSplitMode.equal,
         ExpenseVisibility visibility = ExpenseVisibility.group,
-        bool isPreTrip = false,
       }) {
         return ExpenseItem(
           id: id,
@@ -514,7 +513,6 @@ void main() {
           activityId: activityId,
           activityName: activityName,
           activityCategory: activityCategory,
-          isPreTrip: isPreTrip,
           referencePriceSnapshot: snapshot,
         );
       }
@@ -577,12 +575,11 @@ void main() {
       final ussDynamic = makeLinked(
         id: 'e4',
         title: 'Universal Studios Singapore',
-        category: 'Pre-Trip',
+        category: 'Tickets',
         amountMinor: 9200, // SGD 92 vs From SGD 76
         activityId: 's-uss',
         activityName: 'Universal Studios Singapore',
         activityCategory: 'Tickets',
-        isPreTrip: true,
         snapshot: const ReferencePriceSnapshot(
           pricingType: 'FROM',
           minAmount: 76,
@@ -722,6 +719,39 @@ void main() {
         rateForCurrency: (_) => null,
       );
       expect(missingFx, isEmpty);
+    });
+
+    test('Legacy Pre-Trip expense records map cleanly to Other without losing amounts or splits', () {
+      expect(kExpenseCategories, isNot(contains('Pre-Trip')));
+      expect(kExpenseCategories, hasLength(7));
+
+      final legacy = ExpenseItem.fromMap('exp-legacy-1', {
+        'title': 'Travel Insurance',
+        'category': 'Pre-Trip',
+        'amountMinor': 6500,
+        'currency': 'MYR',
+        'baseAmountMinor': 6500,
+        'settlementCurrency': 'MYR',
+        'fxRateUsed': 1.0,
+        'paidBy': 'u1',
+        'splitMode': 'equal',
+        'participants': ['u1', 'u2'],
+        'shares': {'u1': 3250, 'u2': 3250},
+        'visibility': 'group',
+        'spentAt': '2026-12-01T00:00:00.000Z',
+        'isPreTrip': true,
+        'createdBy': 'u1',
+      });
+
+      expect(legacy.category, 'Other');
+      expect(legacy.amountMinor, 6500);
+      expect(legacy.baseAmountMinor, 6500);
+      expect(legacy.shares, {'u1': 3250, 'u2': 3250});
+      expect(legacy.title, 'Travel Insurance');
+
+      final serialized = legacy.toMap();
+      expect(serialized['category'], 'Other');
+      expect(serialized.containsKey('isPreTrip'), isFalse);
     });
   });
 }
