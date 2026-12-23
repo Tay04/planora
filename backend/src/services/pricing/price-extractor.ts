@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { RequestCancelledError } from '../ai/gemini.js';
-import type { AiTextProvider } from '../ai/schemas.js';
+import type { AiCallTelemetry, AiTextProvider } from '../ai/schemas.js';
 import type { DeepSeekSearchResult } from '../search/deepseek-search.js';
 import {
   createUnavailablePricing,
@@ -387,6 +387,7 @@ export async function extractBatchPricingWithAi(params: {
 }): Promise<{
   extracted: Map<string, RawExtractedPriceItem>;
   provider: string;
+  telemetry?: AiCallTelemetry;
   failed: boolean;
 }> {
   if (params.batch.length === 0) {
@@ -420,29 +421,75 @@ export async function extractBatchPricingWithAi(params: {
   const providers = [params.primary, params.fallback].filter(
     (p): p is AiTextProvider => Boolean(p),
   );
+  // Bounded per-provider timeout for structured price extraction so a sluggish
+  // primary model fails over to Groq quickly instead of stalling for 30s.
+  const perProviderTimeoutMs = 10_000;
 
   for (const provider of providers) {
     if (params.signal?.aborted) {
       throw new RequestCancelledError();
     }
+    const localController = new AbortController();
+    let timedOut = false;
+    const onCallerAbort = () => localController.abort();
+    params.signal?.addEventListener('abort', onCallerAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      localController.abort();
+    }, perProviderTimeoutMs);
     try {
-      const rawText = await provider.generateJson(
-        BATCH_PRICE_EXTRACTION_SYSTEM_PROMPT,
-        userPrompt,
-        params.signal,
-      );
+      const startedAt = Date.now();
+      let rawText: string;
+      let telemetry: AiCallTelemetry;
+      if (provider.generateJsonWithTelemetry) {
+        const res = await provider.generateJsonWithTelemetry(
+          BATCH_PRICE_EXTRACTION_SYSTEM_PROMPT,
+          userPrompt,
+          localController.signal,
+        );
+        rawText = res.text;
+        telemetry = res.telemetry;
+      } else {
+        rawText = await provider.generateJson(
+          BATCH_PRICE_EXTRACTION_SYSTEM_PROMPT,
+          userPrompt,
+          localController.signal,
+        );
+        const genMs = Math.max(0, Date.now() - startedAt);
+        telemetry = {
+          provider: provider.name.startsWith('groq') ? 'groq' : 'gemini',
+          model: provider.name.replace(/^groq:/, ''),
+          timeToFirstTokenMs: genMs,
+          generationTimeMs: genMs,
+        };
+      }
       const parsed = _parseBatchExtractionJson(rawText);
       const map = new Map<string, RawExtractedPriceItem>();
       for (const entry of parsed.items) {
         map.set(entry.placeKey, entry);
       }
-      return { extracted: map, provider: provider.name, failed: false };
+      return {
+        extracted: map,
+        provider: telemetry.model || provider.name,
+        telemetry,
+        failed: false,
+      };
     } catch (err) {
-      if (err instanceof RequestCancelledError) throw err;
+      if (params.signal?.aborted) {
+        throw new RequestCancelledError();
+      }
+      if (err instanceof RequestCancelledError && !timedOut) throw err;
       console.warn(
         `[PriceExtractor] Provider ${provider.name} failed batch extraction:`,
-        err instanceof Error ? err.message : String(err),
+        timedOut
+          ? `Timed out after ${perProviderTimeoutMs}ms; failing over to next provider.`
+          : err instanceof Error
+            ? err.message
+            : String(err),
       );
+    } finally {
+      clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onCallerAbort);
     }
   }
 

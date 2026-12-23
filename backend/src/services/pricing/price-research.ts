@@ -1,6 +1,10 @@
 import { GeminiProvider, RequestCancelledError } from '../ai/gemini.js';
 import { GroqProvider } from '../ai/groq.js';
-import type { AiTextProvider } from '../ai/schemas.js';
+import type {
+  AiCallTelemetry,
+  AiPerformanceTelemetry,
+  AiTextProvider,
+} from '../ai/schemas.js';
 import {
   DeepSeekApiError,
   DeepSeekSearchService,
@@ -50,11 +54,15 @@ export interface BatchPriceResearchResult {
     deduplicatedCount: number;
     searchCalls: number;
     fetchCalls: number;
+    searchTimeMs: number;
+    fetchTimeMs: number;
+    aiGenerationTimeMs: number;
     verifiedCount: number;
     temporarilyUnavailableCount: number;
     unavailableCount: number;
     durationMs: number;
   };
+  telemetry: AiPerformanceTelemetry;
 }
 
 export interface PriceResearchServiceOptions {
@@ -111,14 +119,47 @@ export class PriceResearchService {
   }
 
   /**
-   * Researches real-time pricing for a list of places cleanly, sharing cache entries
-   * and deduplicating identical concurrent requests across users.
+   * Fast parallel cache-only hydration used by itinerary generation so cached
+   * place prices attach immediately (~1-5ms) without blocking on DeepSeek Search/Fetch.
+   */
+  async lookupCachedPlaces(
+    items: PlacePriceResearchItem[],
+    signal?: AbortSignal,
+  ): Promise<{ byKey: Map<string, PlacePricing>; cacheHits: number }> {
+    const byKey = new Map<string, PlacePricing>();
+    if (items.length === 0) return { byKey, cacheHits: 0 };
+
+    const uniqueItems = new Map<string, PlacePriceResearchItem>();
+    for (const item of items) {
+      const key = this.buildItemKey(item);
+      if (!uniqueItems.has(key)) uniqueItems.set(key, item);
+    }
+
+    let cacheHits = 0;
+    await Promise.all(
+      Array.from(uniqueItems.entries()).map(async ([key, item]) => {
+        if (signal?.aborted) return;
+        const cached = await this.cache.get(item);
+        if (cached) {
+          cacheHits++;
+          byKey.set(key, cached);
+        }
+      }),
+    );
+
+    return { byKey, cacheHits };
+  }
+
+  /**
+   * Researches real-time pricing for a list of places cleanly, sharing cache entries,
+   * running parallel cache reads & extraction chunks, and streaming resolved updates.
    */
   async researchPlaces(
     items: PlacePriceResearchItem[],
     opts: {
       signal?: AbortSignal;
       onProgress?: (message: string) => void;
+      onChunkResolved?: (chunk: Map<string, PlacePricing>) => void;
     } = {},
   ): Promise<BatchPriceResearchResult> {
     const batchStartedAt = Date.now();
@@ -130,6 +171,12 @@ export class PriceResearchService {
     let deduplicatedCount = 0;
     let searchCalls = 0;
     let fetchCalls = 0;
+    let searchTimeMs = 0;
+    let fetchTimeMs = 0;
+    let aiGenerationTimeMs = 0;
+    let firstTokenMs: number | null = null;
+    let aiProvider = 'cache';
+    let aiModel = 'cache';
 
     // Deduplicate identical places within the same itinerary request
     const uniqueItems = new Map<string, PlacePriceResearchItem>();
@@ -140,17 +187,25 @@ export class PriceResearchService {
       }
     }
 
-    // Step 1: Check PlacePriceCache for every unique place
+    // Step 1: Parallel PlacePriceCache check for every unique place
     const misses: Array<{ key: string; item: PlacePriceResearchItem }> = [];
-    for (const [key, item] of uniqueItems.entries()) {
-      if (opts.signal?.aborted) {
-        throw new RequestCancelledError();
-      }
-      const started = Date.now();
-      const cached = await this.cache.get(item);
+    const cachedChunk = new Map<string, PlacePricing>();
+    const cacheChecks = await Promise.all(
+      Array.from(uniqueItems.entries()).map(async ([key, item]) => {
+        if (opts.signal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        const started = Date.now();
+        const cached = await this.cache.get(item);
+        return { key, item, cached, durationMs: Date.now() - started };
+      }),
+    );
+
+    for (const { key, item, cached, durationMs } of cacheChecks) {
       if (cached) {
         cacheHits++;
         byKey.set(key, cached);
+        cachedChunk.set(key, cached);
         outcomes.push({
           placeKey: key,
           query: null,
@@ -161,7 +216,7 @@ export class PriceResearchService {
           resultCount: 0,
           httpStatus: null,
           extractionStatus: 'CACHE_HIT',
-          durationMs: Date.now() - started,
+          durationMs,
         });
       } else {
         cacheMisses++;
@@ -169,8 +224,12 @@ export class PriceResearchService {
       }
     }
 
+    if (cachedChunk.size > 0) {
+      opts.onChunkResolved?.(cachedChunk);
+    }
+
     if (misses.length === 0) {
-      return this._finalizeResult(
+      return this._finalizeResult({
         byKey,
         outcomes,
         batchStartedAt,
@@ -179,12 +238,19 @@ export class PriceResearchService {
         deduplicatedCount,
         searchCalls,
         fetchCalls,
-      );
+        searchTimeMs,
+        fetchTimeMs,
+        aiGenerationTimeMs,
+        timeToFirstTokenMs: firstTokenMs,
+        aiProvider,
+        model: aiModel,
+      });
     }
 
     // If DeepSeek Search is disabled or missing API key, report TEMPORARILY_UNAVAILABLE cleanly
     if (!this.searchService.isConfigured) {
       const checkedAt = new Date().toISOString();
+      const unavailableChunk = new Map<string, PlacePricing>();
       for (const { key, item } of misses) {
         const fallback = createUnavailablePricing(
           'TEMPORARILY_UNAVAILABLE',
@@ -192,6 +258,7 @@ export class PriceResearchService {
           item.travelDate ?? null,
         );
         byKey.set(key, fallback);
+        unavailableChunk.set(key, fallback);
         outcomes.push({
           placeKey: key,
           query: null,
@@ -206,7 +273,10 @@ export class PriceResearchService {
           durationMs: 0,
         });
       }
-      return this._finalizeResult(
+      if (unavailableChunk.size > 0) {
+        opts.onChunkResolved?.(unavailableChunk);
+      }
+      return this._finalizeResult({
         byKey,
         outcomes,
         batchStartedAt,
@@ -215,7 +285,13 @@ export class PriceResearchService {
         deduplicatedCount,
         searchCalls,
         fetchCalls,
-      );
+        searchTimeMs,
+        fetchTimeMs,
+        aiGenerationTimeMs,
+        timeToFirstTokenMs: firstTokenMs,
+        aiProvider: 'none',
+        model: 'unconfigured',
+      });
     }
 
     // Step 2: Claim in-flight deduplication slots synchronously so concurrent users
@@ -290,6 +366,11 @@ export class PriceResearchService {
 
     try {
       // Gather Search + conditional Fetch evidence in parallel (queue caps concurrency!)
+      const gatherWallStart = Date.now();
+      let maxSearchMs = 0;
+      let maxFetchMs = 0;
+      const immediateFallbacks = new Map<string, PlacePricing>();
+
       await Promise.all(
         ownedMisses.map(async (owned) => {
           const gathered = await this._gatherEvidenceForPlace(
@@ -298,6 +379,12 @@ export class PriceResearchService {
           );
           searchCalls += gathered.searchCount;
           fetchCalls += gathered.fetchCount;
+          if (gathered.searchTimeMs > maxSearchMs) {
+            maxSearchMs = gathered.searchTimeMs;
+          }
+          if (gathered.fetchTimeMs > maxFetchMs) {
+            maxFetchMs = gathered.fetchTimeMs;
+          }
 
           if (gathered.temporaryError) {
             const temp = createUnavailablePricing(
@@ -319,6 +406,7 @@ export class PriceResearchService {
               durationMs: Date.now() - owned.startedAt,
             });
             settleOwned(owned, temp);
+            immediateFallbacks.set(owned.key, temp);
             return;
           }
 
@@ -341,6 +429,7 @@ export class PriceResearchService {
               durationMs: Date.now() - owned.startedAt,
             });
             settleOwned(owned, none);
+            immediateFallbacks.set(owned.key, none);
             return;
           }
 
@@ -355,43 +444,74 @@ export class PriceResearchService {
         }),
       );
 
-      // Step 3: Batched Gemini -> Groq price extraction + strict backend validation + Firestore cache write
+      const gatherWallMs = Date.now() - gatherWallStart;
+      // Report wall-clock search & fetch durations accurately (bounded by gather phase)
+      fetchTimeMs = maxFetchMs;
+      searchTimeMs =
+        searchCalls > 0 ? Math.max(0, gatherWallMs - maxFetchMs) : 0;
+
+      if (immediateFallbacks.size > 0) {
+        opts.onChunkResolved?.(immediateFallbacks);
+      }
+
+      // Step 3: PARALLEL batched Gemini -> Groq price extraction + strict backend validation + Firestore cache write
       if (readyForExtraction.length > 0) {
         opts.onProgress?.('Verifying place prices and official sources...');
+        const extractionWallStart = Date.now();
+        const chunks: GatheredMiss[][] = [];
         for (
           let i = 0;
           i < readyForExtraction.length;
           i += this.extractionBatchSize
         ) {
-          const chunk = readyForExtraction.slice(
-            i,
-            i + this.extractionBatchSize,
-          );
-          const extractedMap = await this._extractValidateAndCacheBatch(
-            chunk.map((c) => ({
-              key: c.owned.key,
-              item: c.owned.item,
-              query: c.query,
-              docs: c.docs,
-              fetchCount: c.fetchCount,
-              resultCount: c.resultCount,
-              httpStatus: c.httpStatus,
-              startedAt: c.owned.startedAt,
-            })),
-            outcomes,
-            opts.signal,
-          );
-          for (const c of chunk) {
-            const resolved =
-              extractedMap.get(c.owned.key) ??
-              createUnavailablePricing(
-                'UNAVAILABLE',
-                new Date().toISOString(),
-                c.owned.item.travelDate ?? null,
-              );
-            settleOwned(c.owned, resolved);
-          }
+          chunks.push(readyForExtraction.slice(i, i + this.extractionBatchSize));
         }
+
+        await Promise.all(
+          chunks.map(async (chunk) => {
+            const { out: extractedMap, telemetry } =
+              await this._extractValidateAndCacheBatch(
+                chunk.map((c) => ({
+                  key: c.owned.key,
+                  item: c.owned.item,
+                  query: c.query,
+                  docs: c.docs,
+                  fetchCount: c.fetchCount,
+                  resultCount: c.resultCount,
+                  httpStatus: c.httpStatus,
+                  startedAt: c.owned.startedAt,
+                })),
+                outcomes,
+                opts.signal,
+              );
+            if (telemetry) {
+              aiProvider = telemetry.provider;
+              aiModel = telemetry.model;
+              if (
+                firstTokenMs === null ||
+                telemetry.timeToFirstTokenMs < firstTokenMs
+              ) {
+                firstTokenMs = telemetry.timeToFirstTokenMs;
+              }
+            }
+            const chunkResolved = new Map<string, PlacePricing>();
+            for (const c of chunk) {
+              const resolved =
+                extractedMap.get(c.owned.key) ??
+                createUnavailablePricing(
+                  'UNAVAILABLE',
+                  new Date().toISOString(),
+                  c.owned.item.travelDate ?? null,
+                );
+              settleOwned(c.owned, resolved);
+              chunkResolved.set(c.owned.key, resolved);
+            }
+            if (chunkResolved.size > 0) {
+              opts.onChunkResolved?.(chunkResolved);
+            }
+          }),
+        );
+        aiGenerationTimeMs = Date.now() - extractionWallStart;
       }
     } catch (err) {
       // Settle any remaining owned promises so concurrent waiters never deadlock
@@ -419,12 +539,15 @@ export class PriceResearchService {
 
     // Await any concurrent sibling lookups we deduplicated against
     if (dedupWaiters.length > 0) {
+      const dedupChunk = new Map<string, PlacePricing>();
       await Promise.all(
         dedupWaiters.map(async (w) => {
           try {
             const pricing = await w.promise;
             deduplicatedCount++;
+            cacheHits++;
             byKey.set(w.key, pricing);
+            dedupChunk.set(w.key, pricing);
             outcomes.push({
               placeKey: w.key,
               query: null,
@@ -444,6 +567,7 @@ export class PriceResearchService {
               null,
             );
             byKey.set(w.key, temp);
+            dedupChunk.set(w.key, temp);
             outcomes.push({
               placeKey: w.key,
               query: null,
@@ -459,9 +583,12 @@ export class PriceResearchService {
           }
         }),
       );
+      if (dedupChunk.size > 0) {
+        opts.onChunkResolved?.(dedupChunk);
+      }
     }
 
-    return this._finalizeResult(
+    return this._finalizeResult({
       byKey,
       outcomes,
       batchStartedAt,
@@ -470,7 +597,13 @@ export class PriceResearchService {
       deduplicatedCount,
       searchCalls,
       fetchCalls,
-    );
+      searchTimeMs,
+      fetchTimeMs,
+      aiGenerationTimeMs,
+      timeToFirstTokenMs: firstTokenMs,
+      aiProvider,
+      model: aiModel,
+    });
   }
 
   private async _gatherEvidenceForPlace(
@@ -481,6 +614,10 @@ export class PriceResearchService {
     docs: PriceEvidenceDocument[];
     searchCount: number;
     fetchCount: number;
+    searchTimeMs: number;
+    fetchTimeMs: number;
+    searchCacheHit: boolean;
+    fetchCacheHit: boolean;
     resultCount: number;
     httpStatus: number;
     temporaryError?: DeepSeekApiError;
@@ -488,6 +625,10 @@ export class PriceResearchService {
     const query = buildPlacePriceQuery(item);
     let searchCount = 0;
     let fetchCount = 0;
+    let searchTimeMs = 0;
+    let fetchTimeMs = 0;
+    let searchCacheHit = false;
+    let fetchCacheHit = false;
 
     try {
       const searchRes = await this.searchService.search({
@@ -496,7 +637,9 @@ export class PriceResearchService {
         oriQuestion: `What is the current admission or menu price for ${item.placeName} in ${item.city}?`,
         signal,
       });
-      searchCount = 1;
+      searchCacheHit = Boolean(searchRes.cacheHit);
+      searchCount = searchCacheHit ? 0 : 1;
+      searchTimeMs = searchRes.durationMs;
 
       const ranked = rankSearchResults(searchRes.results, item);
       if (ranked.length === 0) {
@@ -505,32 +648,42 @@ export class PriceResearchService {
           docs: [],
           searchCount,
           fetchCount: 0,
+          searchTimeMs,
+          fetchTimeMs: 0,
+          searchCacheHit,
+          fetchCacheHit: false,
           resultCount: searchRes.results.length,
           httpStatus: searchRes.statusCode,
         };
       }
 
-      // Conditional Fetch: max 1 trusted URL per place ONLY when Search content lacks reliable price details
+      // Conditional Fetch: max 1 trusted URL per place ONLY when Search content lacks reliable price details.
+      // Runs with DeepSeekSearchService's independent fetchTimeoutMs so a slow site never blocks the batch.
       if (this.maxFetchesPerPlace > 0) {
         const target = selectUrlToFetch(ranked);
         if (target) {
+          const fetchStartedAt = Date.now();
           try {
             const fetched = await this.searchService.fetchPage({
               url: target.url,
               signal,
             });
-            fetchCount = 1;
+            fetchCacheHit = Boolean(fetched.cacheHit);
+            fetchCount = fetchCacheHit ? 0 : 1;
+            fetchTimeMs = fetched.durationMs;
             if (fetched.content.length > target.text.length) {
               target.text = `${fetched.title ? `Title: ${fetched.title}\n` : ''}${fetched.content.slice(0, 4500)}`;
               target.fromFetch = true;
             }
           } catch (fetchErr) {
+            fetchTimeMs = Date.now() - fetchStartedAt;
             if (fetchErr instanceof DeepSeekApiError) {
-              // 404/403 on an individual site is non-fatal — keep the Search snippets/summaries!
+              // 404/403/TIMEOUT on an individual site is non-fatal — keep the Search snippets/summaries!
               console.warn('[PriceResearch] Optional DeepSeek Fetch skipped/failed:', {
                 url: target.url,
                 code: fetchErr.code,
                 httpStatus: fetchErr.statusCode,
+                durationMs: fetchTimeMs,
               });
             }
           }
@@ -542,6 +695,10 @@ export class PriceResearchService {
         docs: ranked,
         searchCount,
         fetchCount,
+        searchTimeMs,
+        fetchTimeMs,
+        searchCacheHit,
+        fetchCacheHit,
         resultCount: searchRes.results.length,
         httpStatus: searchRes.statusCode,
       };
@@ -561,6 +718,10 @@ export class PriceResearchService {
           docs: [],
           searchCount,
           fetchCount,
+          searchTimeMs,
+          fetchTimeMs,
+          searchCacheHit,
+          fetchCacheHit,
           resultCount: 0,
           httpStatus: err.statusCode,
           temporaryError: err,
@@ -583,7 +744,10 @@ export class PriceResearchService {
     }>,
     outcomes: PlaceResearchOutcome[],
     signal?: AbortSignal,
-  ): Promise<Map<string, PlacePricing>> {
+  ): Promise<{
+    out: Map<string, PlacePricing>;
+    telemetry?: AiCallTelemetry;
+  }> {
     const out = new Map<string, PlacePricing>();
     const checkedAt = new Date().toISOString();
 
@@ -597,6 +761,8 @@ export class PriceResearchService {
       fallback: this.fallbackAi,
       signal,
     });
+
+    const cacheWrites: Promise<void>[] = [];
 
     for (const entry of chunk) {
       if (batchRes.failed) {
@@ -634,7 +800,7 @@ export class PriceResearchService {
         validated.pricing.verificationStatus === 'VERIFIED' ||
         validated.pricing.verificationStatus === 'DATE_DEPENDENT_ESTIMATE'
       ) {
-        await this.cache.set(entry.item, validated.pricing);
+        cacheWrites.push(this.cache.set(entry.item, validated.pricing));
       }
 
       outcomes.push({
@@ -656,23 +822,33 @@ export class PriceResearchService {
       });
     }
 
-    return out;
+    if (cacheWrites.length > 0) {
+      await Promise.all(cacheWrites);
+    }
+
+    return { out, telemetry: batchRes.telemetry };
   }
 
-  private _finalizeResult(
-    byKey: Map<string, PlacePricing>,
-    outcomes: PlaceResearchOutcome[],
-    batchStartedAt: number,
-    cacheHits: number,
-    cacheMisses: number,
-    deduplicatedCount: number,
-    searchCalls: number,
-    fetchCalls: number,
-  ): BatchPriceResearchResult {
+  private _finalizeResult(params: {
+    byKey: Map<string, PlacePricing>;
+    outcomes: PlaceResearchOutcome[];
+    batchStartedAt: number;
+    cacheHits: number;
+    cacheMisses: number;
+    deduplicatedCount: number;
+    searchCalls: number;
+    fetchCalls: number;
+    searchTimeMs: number;
+    fetchTimeMs: number;
+    aiGenerationTimeMs: number;
+    timeToFirstTokenMs: number | null;
+    aiProvider: string;
+    model: string;
+  }): BatchPriceResearchResult {
     let verifiedCount = 0;
     let temporarilyUnavailableCount = 0;
     let unavailableCount = 0;
-    for (const p of byKey.values()) {
+    for (const p of params.byKey.values()) {
       if (
         p.verificationStatus === 'VERIFIED' ||
         p.verificationStatus === 'DATE_DEPENDENT_ESTIMATE'
@@ -685,20 +861,43 @@ export class PriceResearchService {
       }
     }
 
+    const totalResponseTimeMs = Date.now() - params.batchStartedAt;
     const summary = {
-      totalPlaces: byKey.size,
-      cacheHits,
-      cacheMisses,
-      deduplicatedCount,
-      searchCalls,
-      fetchCalls,
+      totalPlaces: params.byKey.size,
+      cacheHits: params.cacheHits,
+      cacheMisses: params.cacheMisses,
+      deduplicatedCount: params.deduplicatedCount,
+      searchCalls: params.searchCalls,
+      fetchCalls: params.fetchCalls,
+      searchTimeMs: params.searchTimeMs,
+      fetchTimeMs: params.fetchTimeMs,
+      aiGenerationTimeMs: params.aiGenerationTimeMs,
       verifiedCount,
       temporarilyUnavailableCount,
       unavailableCount,
-      durationMs: Date.now() - batchStartedAt,
+      durationMs: totalResponseTimeMs,
+    };
+
+    const telemetry: AiPerformanceTelemetry = {
+      aiProvider: params.aiProvider,
+      model: params.model,
+      timeToFirstTokenMs: params.timeToFirstTokenMs,
+      aiGenerationTimeMs: params.aiGenerationTimeMs,
+      searchTimeMs: params.searchTimeMs,
+      fetchTimeMs: params.fetchTimeMs,
+      cacheHits: params.cacheHits,
+      totalResponseTimeMs,
     };
 
     console.log('[PriceResearchSummary]', summary);
-    return { byKey, outcomes, summary };
+    console.log('[PlanoraPerformance]', {
+      stage: 'pricing_research',
+      ...telemetry,
+      searchCalls: params.searchCalls,
+      fetchCalls: params.fetchCalls,
+      verifiedCount,
+      unavailableCount,
+    });
+    return { byKey: params.byKey, outcomes: params.outcomes, summary, telemetry };
   }
 }

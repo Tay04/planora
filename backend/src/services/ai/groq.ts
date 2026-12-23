@@ -1,7 +1,7 @@
 import Groq from 'groq-sdk';
 import { env } from '../../config/env.js';
 import { ProviderError, RequestCancelledError } from './gemini.js';
-import type { AiTextProvider } from './schemas.js';
+import type { AiCallTelemetry, AiTextProvider } from './schemas.js';
 
 /**
  * Fallback AI provider using the official `groq-sdk`.
@@ -29,6 +29,19 @@ export class GroqProvider implements AiTextProvider {
     userPrompt: string,
     signal?: AbortSignal,
   ): Promise<string> {
+    const res = await this.generateJsonWithTelemetry(
+      systemPrompt,
+      userPrompt,
+      signal,
+    );
+    return res.text;
+  }
+
+  async generateJsonWithTelemetry(
+    systemPrompt: string,
+    userPrompt: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; telemetry: AiCallTelemetry }> {
     if (signal?.aborted) {
       throw new RequestCancelledError();
     }
@@ -45,7 +58,7 @@ export class GroqProvider implements AiTextProvider {
     for (const modelId of this.modelCandidates) {
       if (signal?.aborted) throw new RequestCancelledError();
       try {
-        return await this._callModel(
+        return await this._callModelStreaming(
           client,
           modelId,
           systemPrompt,
@@ -68,30 +81,65 @@ export class GroqProvider implements AiTextProvider {
     throw lastError ?? new ProviderError(this.name, 502, 'Groq API request failed.');
   }
 
-  private async _callModel(
+  private async _callModelStreaming(
     client: Groq,
     modelId: string,
     systemPrompt: string,
     userPrompt: string,
     signal?: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ text: string; telemetry: AiCallTelemetry }> {
+    const startedAt = Date.now();
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
 
+    const runStream = async (): Promise<{
+      text: string;
+      timeToFirstTokenMs: number;
+    }> => {
+      const stream = await client.chat.completions.create(
+        {
+          model: modelId,
+          temperature: 0.3,
+          stream: true,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        },
+        { signal },
+      );
+      let firstTokenAt: number | null = null;
+      const chunks: string[] = [];
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        const delta = chunk.choices[0]?.delta?.content ?? '';
+        if (delta.length > 0) {
+          if (firstTokenAt === null) {
+            firstTokenAt = Date.now();
+          }
+          chunks.push(delta);
+        }
+      }
+      const text = chunks.join('').trim();
+      if (!text) {
+        throw new ProviderError(
+          `groq:${modelId}`,
+          502,
+          `Groq (${modelId}) returned an empty response.`,
+        );
+      }
+      return {
+        text,
+        timeToFirstTokenMs: Math.max(0, (firstTokenAt ?? Date.now()) - startedAt),
+      };
+    };
+
     try {
-      const completion = await Promise.race([
-        client.chat.completions.create(
-          {
-            model: modelId,
-            temperature: 0.3,
-            response_format: { type: 'json_object' },
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-          },
-          { signal },
-        ),
+      const { text, timeToFirstTokenMs } = await Promise.race([
+        runStream(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () =>
@@ -111,11 +159,15 @@ export class GroqProvider implements AiTextProvider {
         }),
       ]);
 
-      const text = completion.choices[0]?.message?.content?.trim();
-      if (!text) {
-        throw new ProviderError(`groq:${modelId}`, 502, `Groq (${modelId}) returned an empty response.`);
-      }
-      return text;
+      return {
+        text,
+        telemetry: {
+          provider: 'groq',
+          model: modelId,
+          timeToFirstTokenMs,
+          generationTimeMs: Math.max(0, Date.now() - startedAt),
+        },
+      };
     } catch (err) {
       if (err instanceof RequestCancelledError || err instanceof ProviderError) {
         throw err;

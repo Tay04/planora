@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
@@ -68,6 +69,10 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
   bool _isBuildingTrip = false;
   final Map<String, String> _savedTripIdByCardKey = {};
   final Map<String, Set<String>> _locallyAddedStopKeysByTrip = {};
+  final Map<String, Set<String>> _checkingPriceStopKeysByMessageId = {};
+  final Map<String, Map<int, PlacePricing>> _hydratedStopPricingByMessageId =
+      {};
+  final Map<String, CancelToken> _pricingCancelTokensByMessageId = {};
   AiProgressUpdate? _liveProgress;
   String? _errorMessage;
   String? _lastFailedPrompt;
@@ -93,6 +98,10 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     _completedStreamMessageIds.addAll(_pendingStreamMessageIds);
     _pendingStreamMessageIds.clear();
     _activeCancelToken?.cancel('Screen disposed');
+    for (final token in _pricingCancelTokensByMessageId.values) {
+      token.cancel('Screen disposed');
+    }
+    _pricingCancelTokensByMessageId.clear();
     _scrollCtrl.removeListener(_onScrollPositionChanged);
     _inputCtrl.dispose();
     _inputFocusNode.dispose();
@@ -132,6 +141,12 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
   void _resetLocalStateForUser(String? newUid) {
     _activeCancelToken?.cancel('User switched or signed out');
     _activeCancelToken = null;
+    for (final token in _pricingCancelTokensByMessageId.values) {
+      token.cancel('User switched or signed out');
+    }
+    _pricingCancelTokensByMessageId.clear();
+    _checkingPriceStopKeysByMessageId.clear();
+    _hydratedStopPricingByMessageId.clear();
     _boundUid = newUid;
     _activeConversationId = null;
     _optimisticConv = null;
@@ -804,6 +819,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           weatherNotice: finalRouteCard.weatherNotice,
           dateFlexibilityNote: finalRouteCard.dateFlexibilityNote,
           pacingNote: finalRouteCard.pacingNote,
+          pricingStatus: finalRouteCard.pricingStatus,
           highlights: finalRouteCard.highlights,
           stops: finalRouteCard.stops
               .map(
@@ -818,6 +834,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                   lat: s.lat,
                   lng: s.lng,
                   imageUrl: s.imageUrl,
+                  pricing: s.pricing,
                   estimatedCostMinor: s.estimatedCostMinor,
                   estimatedCostUsd: s.estimatedCostUsd,
                   requiresAdvanceBooking: s.requiresAdvanceBooking,
@@ -872,6 +889,24 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
 
       _optimisticConv = completedConv;
       await convRepo.saveConversation(user.uid, completedConv);
+
+      // Decoupled async DeepSeek place-based pricing hydration:
+      // AI reply + itinerary stops are already rendered immediately above;
+      // now resolve uncached stop prices in the background without blocking UI
+      // or replaying StreamingText.
+      if (assistantMsg.routeCard != null &&
+          assistantMsg.routeCard!.hasPendingPricing) {
+        unawaited(
+          _hydrateRouteCardPricingAsync(
+            uid: user.uid,
+            convId: convId,
+            messageId: assistantMsg.id,
+            card: assistantMsg.routeCard!,
+            planningState: mergedPlanningState,
+            travelTaste: effectiveTravelTaste,
+          ),
+        );
+      }
     } on ApiException catch (e) {
       if (mounted && e.code != 'GENERATION_CANCELLED') {
         setState(() {
@@ -901,6 +936,240 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
       }
       if (_activeCancelToken == cancelToken) {
         _activeCancelToken = null;
+      }
+    }
+  }
+
+  PlacePricing _unavailablePlacePricing() => PlacePricing(
+        type: 'UNKNOWN',
+        description: 'Price unavailable',
+        checkedAt: DateTime.now().toUtc().toIso8601String(),
+        verificationStatus: 'UNAVAILABLE',
+      );
+
+  String? _travelDateForStopDay(TravelPlanningState state, int dayIndex) {
+    if (state.travelDateMode != 'SPECIFIC_DATES' ||
+        state.startDate == null ||
+        dayIndex <= 0) {
+      return null;
+    }
+    final parsed = DateTime.tryParse(state.startDate!);
+    if (parsed == null) return null;
+    final target = parsed.add(Duration(days: dayIndex - 1));
+    final y = target.year.toString().padLeft(4, '0');
+    final m = target.month.toString().padLeft(2, '0');
+    final d = target.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  AiChatMessage _applyHydratedPricingToMessage(AiChatMessage msg) {
+    final card = msg.routeCard;
+    if (card == null) return msg;
+    final overrides = _hydratedStopPricingByMessageId[msg.id];
+    if (overrides == null || overrides.isEmpty) return msg;
+    final updatedStops = <AiStopDraft>[
+      for (int i = 0; i < card.stops.length; i++)
+        overrides.containsKey(i)
+            ? card.stops[i].copyWith(pricing: overrides[i])
+            : card.stops[i],
+    ];
+    final stillChecking =
+        _checkingPriceStopKeysByMessageId[msg.id]?.isNotEmpty ?? false;
+    return msg.copyWith(
+      routeCard: card.copyWith(
+        pricingStatus: stillChecking ? 'PENDING' : 'COMPLETE',
+        stops: updatedStops,
+      ),
+    );
+  }
+
+  Future<void> _hydrateRouteCardPricingAsync({
+    required String uid,
+    required String convId,
+    required String messageId,
+    required AiRouteCard card,
+    required TravelPlanningState planningState,
+    TravelTaste? travelTaste,
+  }) async {
+    final pendingPlaces = <Map<String, dynamic>>[];
+    final indexByKey = <String, int>{};
+    final pendingKeys = <String>{};
+
+    final hasChildren = (travelTaste?.companions
+                .any((c) => RegExp(r'family|kid|child', caseSensitive: false).hasMatch(c)) ??
+            false) ||
+        (travelTaste?.specialNeeds
+                .any((s) => RegExp(r'stroller|kid|child', caseSensitive: false).hasMatch(s)) ??
+            false);
+
+    for (int i = 0; i < card.stops.length; i++) {
+      final stop = card.stops[i];
+      if (stop.pricing != null) continue;
+      final placeId = 'stop-$i';
+      pendingKeys.add(placeId);
+      indexByKey[placeId] = i;
+      indexByKey[stop.title.trim().toLowerCase()] = i;
+      pendingPlaces.add({
+        'placeId': placeId,
+        'placeName': stop.title,
+        'city': card.city,
+        'country': card.country,
+        'category': stop.category,
+        if (_travelDateForStopDay(planningState, stop.dayIndex) != null)
+          'travelDate': _travelDateForStopDay(planningState, stop.dayIndex),
+        'ticketType': 'adult',
+        'hasChildren': hasChildren,
+      });
+    }
+
+    if (pendingPlaces.isEmpty) return;
+
+    final pricingCancelToken = CancelToken();
+    _pricingCancelTokensByMessageId[messageId]?.cancel('Superseded');
+    _pricingCancelTokensByMessageId[messageId] = pricingCancelToken;
+
+    if (mounted) {
+      setState(() {
+        _checkingPriceStopKeysByMessageId[messageId] = Set<String>.from(pendingKeys);
+      });
+    }
+
+    final resolvedByIndex = <int, PlacePricing>{};
+    final aiRepo = ref.read(askAiRepositoryProvider);
+
+    try {
+      await for (final chunk in aiRepo.researchPlacePricingStream(
+        places: pendingPlaces,
+        cancelToken: pricingCancelToken,
+      )) {
+        if (!mounted || pricingCancelToken.isCancelled || _boundUid != uid) {
+          return;
+        }
+        final newlyResolved = <int, PlacePricing>{};
+        for (final entry in chunk.entries) {
+          final idx = indexByKey[entry.key] ??
+              indexByKey[entry.key.trim().toLowerCase()];
+          if (idx != null) {
+            newlyResolved[idx] = entry.value;
+            resolvedByIndex[idx] = entry.value;
+          }
+        }
+        if (newlyResolved.isEmpty) continue;
+
+        setState(() {
+          final existingMap =
+              _hydratedStopPricingByMessageId.putIfAbsent(messageId, () => {});
+          existingMap.addAll(newlyResolved);
+          final checking = _checkingPriceStopKeysByMessageId[messageId];
+          if (checking != null) {
+            for (final idx in newlyResolved.keys) {
+              checking.remove('stop-$idx');
+            }
+          }
+        });
+      }
+    } catch (_) {
+      // Fall through to finally: any unresolved stops transition cleanly to
+      // "Price unavailable" without disturbing the rendered itinerary.
+    } finally {
+      if (_pricingCancelTokensByMessageId[messageId] == pricingCancelToken) {
+        _pricingCancelTokensByMessageId.remove(messageId);
+      }
+      if (!pricingCancelToken.isCancelled && _boundUid == uid) {
+        // Guarantee no stop remains stuck on "Checking price..."
+        for (final place in pendingPlaces) {
+          final key = place['placeId'] as String;
+          final idx = indexByKey[key];
+          if (idx != null && !resolvedByIndex.containsKey(idx)) {
+            resolvedByIndex[idx] = _unavailablePlacePricing();
+          }
+        }
+
+        if (mounted) {
+          setState(() {
+            final existingMap = _hydratedStopPricingByMessageId.putIfAbsent(
+              messageId,
+              () => {},
+            );
+            existingMap.addAll(resolvedByIndex);
+            _checkingPriceStopKeysByMessageId.remove(messageId);
+          });
+        }
+
+        // Persist the finalized hydrated pricing once to conversation history
+        // and sync into an already-saved trip if the user saved early.
+        try {
+          final existingList =
+              ref.read(aiConversationsStreamProvider).value ??
+                  const <AiConversation>[];
+          AiConversation? currentConv;
+          for (final c in existingList) {
+            if (c.id == convId) {
+              currentConv = c;
+              break;
+            }
+          }
+          currentConv ??=
+              _optimisticConv?.id == convId ? _optimisticConv : null;
+          if (currentConv != null) {
+            final updatedMessages = currentConv.messages.map((m) {
+              if (m.id != messageId || m.routeCard == null) return m;
+              final rc = m.routeCard!;
+              final updatedStops = <AiStopDraft>[
+                for (int i = 0; i < rc.stops.length; i++)
+                  resolvedByIndex.containsKey(i)
+                      ? rc.stops[i].copyWith(pricing: resolvedByIndex[i])
+                      : rc.stops[i],
+              ];
+              return m.copyWith(
+                routeCard: rc.copyWith(
+                  pricingStatus: 'COMPLETE',
+                  stops: updatedStops,
+                ),
+              );
+            }).toList();
+
+            final persistedConv = currentConv.copyWith(
+              messages: updatedMessages,
+              updatedAt: DateTime.now(),
+            );
+            if (_optimisticConv?.id == convId) {
+              _optimisticConv = persistedConv;
+            }
+            await ref
+                .read(aiConversationRepositoryProvider)
+                .saveConversation(uid, persistedConv);
+          }
+
+          // If user already tapped "Save to Plans" while prices were checking,
+          // push the verified pricing into the saved trip stops too.
+          final cardKey =
+              '${card.title.trim().toLowerCase()}|${card.city.trim().toLowerCase()}|${card.stops.length}';
+          final savedTripId = _savedTripIdByCardKey[cardKey];
+          if (savedTripId != null && savedTripId.isNotEmpty) {
+            final savedStops =
+                ref.read(tripStopsProvider(savedTripId)).value ??
+                    const <TripStop>[];
+            final pricingByTitle = <String, PlacePricing>{
+              for (final e in resolvedByIndex.entries)
+                if (e.key >= 0 && e.key < card.stops.length)
+                  card.stops[e.key].title.trim().toLowerCase(): e.value,
+            };
+            final tripRepo = ref.read(tripRepositoryProvider);
+            for (final stop in savedStops) {
+              final nextPricing =
+                  pricingByTitle[stop.title.trim().toLowerCase()];
+              if (nextPricing != null) {
+                await tripRepo.updateStop(
+                  savedTripId,
+                  stop.copyWith(pricing: nextPricing),
+                );
+              }
+            }
+          }
+        } catch (_) {
+          // Best-effort persistence; in-memory UI already displays final prices.
+        }
       }
     }
   }
@@ -1865,7 +2134,12 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                       );
                     }
 
-                    final msg = activeConv.messages[index];
+                    final msg = _applyHydratedPricingToMessage(
+                      activeConv.messages[index],
+                    );
+                    final checkingStopKeys =
+                        _checkingPriceStopKeysByMessageId[msg.id] ??
+                            const <String>{};
                     final isLatestAssistant = !msg.isUser &&
                         index == activeConv.messages.length - 1 &&
                         !_isSending;
@@ -1924,6 +2198,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                                     isBuildingTrip: _isBuildingTrip,
                                     isReadOnlyLinkedTrip: isViewerOnLinkedTrip,
                                     addedStopKeys: addedStopKeys,
+                                    checkingStopKeys: checkingStopKeys,
                                     onSuggestionTap: (s) =>
                                         _sendPrompt(promptText: s),
                                     onStructuredReply: (text, selection) =>
@@ -2795,6 +3070,7 @@ class _AssistantMessageCard extends StatelessWidget {
     required this.isBuildingTrip,
     this.isReadOnlyLinkedTrip = false,
     this.addedStopKeys = const <String>{},
+    this.checkingStopKeys = const <String>{},
     required this.onSuggestionTap,
     required this.onStructuredReply,
     required this.onRefinePreferences,
@@ -2814,6 +3090,7 @@ class _AssistantMessageCard extends StatelessWidget {
   final bool isBuildingTrip;
   final bool isReadOnlyLinkedTrip;
   final Set<String> addedStopKeys;
+  final Set<String> checkingStopKeys;
   final ValueChanged<String> onSuggestionTap;
   final void Function(String promptText, Map<String, dynamic> selection)
       onStructuredReply;
@@ -3180,6 +3457,7 @@ class _AssistantMessageCard extends StatelessWidget {
               isBuilding: isBuildingTrip,
               isReadOnlyLinkedTrip: isReadOnlyLinkedTrip,
               addedStopKeys: addedStopKeys,
+              checkingStopKeys: checkingStopKeys,
               onBuild: (selectedStops) =>
                   onBuildItinerary(message.routeCard!, selectedStops),
             ),
@@ -3342,6 +3620,7 @@ class _StructuredRouteCard extends StatefulWidget {
     required this.isBuilding,
     this.isReadOnlyLinkedTrip = false,
     this.addedStopKeys = const <String>{},
+    this.checkingStopKeys = const <String>{},
     required this.onBuild,
   });
 
@@ -3351,6 +3630,7 @@ class _StructuredRouteCard extends StatefulWidget {
   final bool isBuilding;
   final bool isReadOnlyLinkedTrip;
   final Set<String> addedStopKeys;
+  final Set<String> checkingStopKeys;
   final ValueChanged<List<AiStopDraft>?> onBuild;
 
   @override
@@ -3672,12 +3952,17 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                                 style: PlanoraTypography.bodySmall,
                               ),
                             ],
-                            if (stop.pricing != null) ...[
+                            if (stop.pricing != null ||
+                                widget.checkingStopKeys
+                                    .contains('stop-$i')) ...[
                               const SizedBox(height: 6),
                               PlanoraPricingRow(
                                 key: ValueKey('ai-stop-pricing-$i'),
                                 pricing: stop.pricing,
                                 category: stop.category,
+                                isLoading: stop.pricing == null &&
+                                    widget.checkingStopKeys
+                                        .contains('stop-$i'),
                                 compact: true,
                               ),
                             ],

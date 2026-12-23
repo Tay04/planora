@@ -383,6 +383,7 @@ export function createAiRouter(
         },
         meta: {
           provider: 'deepseek-search',
+          telemetry: researched.telemetry,
           usage: priceResearchService.getUsageStats(),
         },
       });
@@ -403,6 +404,136 @@ export function createAiRouter(
       next(err);
     }
   });
+
+  /**
+   * POST /api/v1/pricing/research/stream
+   * Progressive NDJSON streaming place-based pricing lookup:
+   * - Emits `{"type":"price_update","results":[...]}` as cache hits & each extraction chunk complete
+   * - Emits `{"type":"done","ok":true,"summary":{...},"telemetry":{...}}` when finished
+   * Used by Ask AI so itineraries render immediately while prices update asynchronously.
+   */
+  router.post(
+    '/pricing/research/stream',
+    async (req: AuthenticatedRequest, res) => {
+      if (!priceResearchService) {
+        res.status(503).json({
+          ok: false,
+          error: {
+            code: 'PRICING_UNAVAILABLE',
+            message: 'Place pricing research service is not mounted.',
+            retryable: true,
+          },
+        });
+        return;
+      }
+      const parsed = researchPricingRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          ok: false,
+          error: {
+            code: 'INVALID_PRICING_REQUEST',
+            message:
+              parsed.error.issues[0]?.message ??
+              'Invalid place pricing request payload.',
+            retryable: false,
+          },
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const abortController = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      const writeLine = (payload: unknown) => {
+        if (!res.writableEnded && !abortController.signal.aborted) {
+          res.write(`${JSON.stringify(payload)}\n`);
+        }
+      };
+
+      // Map research item key -> all matching caller items so duplicate places both update
+      const itemsByKey = new Map<string, typeof parsed.data.places>();
+      for (const item of parsed.data.places) {
+        const key = priceResearchService.buildItemKey(item);
+        const list = itemsByKey.get(key) ?? [];
+        list.push(item);
+        itemsByKey.set(key, list);
+      }
+
+      try {
+        const researched = await priceResearchService.researchPlaces(
+          parsed.data.places,
+          {
+            signal: abortController.signal,
+            onChunkResolved: (chunkMap) => {
+              const results: Array<{
+                placeId: string | null;
+                placeName: string;
+                city: string;
+                country: string;
+                pricing: unknown;
+              }> = [];
+              for (const [key, pricing] of chunkMap.entries()) {
+                for (const item of itemsByKey.get(key) ?? []) {
+                  results.push({
+                    placeId: item.placeId ?? null,
+                    placeName: item.placeName,
+                    city: item.city,
+                    country: item.country,
+                    pricing,
+                  });
+                }
+              }
+              if (results.length > 0) {
+                writeLine({ type: 'price_update', results });
+              }
+            },
+          },
+        );
+
+        writeLine({
+          type: 'done',
+          ok: true,
+          summary: researched.summary,
+          telemetry: researched.telemetry,
+        });
+        res.end();
+      } catch (err) {
+        if (err instanceof RequestCancelledError) {
+          writeLine({
+            type: 'error',
+            ok: false,
+            error: {
+              code: 'GENERATION_CANCELLED',
+              message: err.message,
+              retryable: true,
+            },
+          });
+          res.end();
+          return;
+        }
+        writeLine({
+          type: 'error',
+          ok: false,
+          error: {
+            code: 'PRICING_STREAM_ERROR',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Unable to check live place prices right now.',
+            retryable: true,
+          },
+        });
+        res.end();
+      }
+    },
+  );
 
   return router;
 }

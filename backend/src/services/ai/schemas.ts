@@ -447,6 +447,7 @@ export const aiRouteCardSchema = z.object({
   dateFlexibilityNote: z.string().max(320).nullable().default(null),
   pacingNote: z.string().max(400).nullable().optional().default(null),
   highlights: z.array(z.string().trim().max(80)).max(6).default([]),
+  pricingStatus: z.enum(['PENDING', 'COMPLETE']).optional().default('COMPLETE'),
   stops: z.array(aiRouteStopSchema).min(1).max(180),
 });
 export type AiRouteCard = z.infer<typeof aiRouteCardSchema>;
@@ -517,6 +518,24 @@ export interface AiProgressEvent {
   message: string;
 }
 
+export interface AiCallTelemetry {
+  provider: string;
+  model: string;
+  timeToFirstTokenMs: number;
+  generationTimeMs: number;
+}
+
+export interface AiPerformanceTelemetry {
+  aiProvider: string;
+  model: string;
+  timeToFirstTokenMs: number | null;
+  aiGenerationTimeMs: number;
+  searchTimeMs: number;
+  fetchTimeMs: number;
+  cacheHits: number;
+  totalResponseTimeMs: number;
+}
+
 export interface AiTextProvider {
   readonly name: string;
   generateJson(
@@ -524,4 +543,9 @@ export interface AiTextProvider {
     userPrompt: string,
     signal?: AbortSignal,
   ): Promise<string>;
+  generateJsonWithTelemetry?(
+    systemPrompt: string,
+    userPrompt: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; telemetry: AiCallTelemetry }>;
 }

@@ -55,6 +55,13 @@ function createMockFx() {
   return new CurrencyExchangeService(fxFetch, () => undefined);
 }
 
+function makeResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 describe('DeepSeek Official Search & Fetch + Place-Based Pricing', () => {
   it('validates public HTTP(S) URLs and strictly blocks private/loopback/credentialed URLs', () => {
     expect(
@@ -866,5 +873,386 @@ describe('DeepSeek Official Search & Fetch + Place-Based Pricing', () => {
     expect(chatRes.body.data.routeCard.stops[0].pricing.sourceUrl).toBe(
       'https://www.senso-ji.jp/english/',
     );
+  });
+
+  it('enforces independent Fetch timeout without blocking Search or other places', async () => {
+    let searchCalls = 0;
+    let fetchCalls = 0;
+
+    const fetchMock: FetchLike = async (url, init) => {
+      const target = String(url);
+      if (target.endsWith('/v1/tools/search')) {
+        searchCalls++;
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+        if ((parsed.query ?? '').toLowerCase().includes('penang hill')) {
+          return makeResponse(200, {
+            results: [
+              {
+                title: 'Penang Hill Official',
+                url: 'https://penanghill.gov.my/tickets',
+                snippet: 'Visit Penang Hill funicular railway.',
+                content: 'General info without exact ticket price.',
+                site_name: 'penanghill.gov.my',
+              },
+            ],
+          });
+        }
+        return makeResponse(200, {
+          results: [
+            {
+              title: 'Khoo Kongsi Official',
+              url: 'https://www.khookongsi.com.my/visit',
+              snippet: 'Admission fee: MYR 15 per adult.',
+              content:
+                'Khoo Kongsi Clanhouse George Town Official Visitor Information. Opening hours: 9:00 AM to 5:00 PM daily. Standard adult entrance ticket is MYR 15 per person. Children aged 5 to 12 years pay MYR 1 per child. Tickets can be purchased directly at the main entrance counter on Cannon Square.',
+              site_name: 'khookongsi.com.my',
+            },
+          ],
+        });
+      }
+      if (target.endsWith('/v1/tools/fetch')) {
+        fetchCalls++;
+        // Simulate hanging webpage that exceeds independent fetchTimeoutMs
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return makeResponse(404, {});
+    };
+
+    const searchService = new DeepSeekSearchService({
+      apiKeyProvider: () => 'test-key',
+      fetchFn: fetchMock,
+      timeoutMs: 5000,
+      fetchTimeoutMs: 550, // Fast independent fetch timeout (clamped min 500ms)
+      fetchMaxRetries: 0,
+      maxConcurrency: 5,
+    });
+
+    const primaryAi: AiTextProvider = {
+      name: 'gemini-2.5-flash',
+      generateJson: vi.fn(async (sys, prompt) => {
+        if (sys.includes('factual price extractor')) {
+          const m = /<untrusted_web_data>\n([\s\S]*?)\n<\/untrusted_web_data>/.exec(
+            prompt,
+          );
+          const parsedInput = JSON.parse(m![1]!) as Array<{
+            placeKey: string;
+            placeName: string;
+          }>;
+          return JSON.stringify({
+            items: parsedInput
+              .filter((p) => p.placeName.includes('Khoo Kongsi'))
+              .map((p) => ({
+                placeKey: p.placeKey,
+                type: 'FIXED',
+                minAmount: 15,
+                maxAmount: 15,
+                currency: 'MYR',
+                unit: 'adult',
+                description: 'MYR 15 / adult',
+                sourceName: 'khookongsi.com.my',
+                sourceUrl: 'https://www.khookongsi.com.my/visit',
+                sourceType: 'OFFICIAL',
+                dateDependent: false,
+                evidenceText:
+                  'Standard adult entrance ticket is MYR 15 per person.',
+              })),
+          });
+        }
+        return JSON.stringify({ items: [] });
+      }),
+    };
+
+    const service = new PriceResearchService({
+      searchService,
+      cache: new PlacePriceCache({ store: new InMemoryCacheStore() }),
+      primaryAi,
+    });
+
+    const startedAt = Date.now();
+    const res = await service.researchPlaces([
+      {
+        placeId: 'p1',
+        placeName: 'Penang Hill',
+        city: 'George Town',
+        country: 'Malaysia',
+        category: 'Attraction',
+        ticketType: 'adult',
+        hasChildren: false,
+      },
+      {
+        placeId: 'p2',
+        placeName: 'Khoo Kongsi',
+        city: 'George Town',
+        country: 'Malaysia',
+        category: 'Culture',
+        ticketType: 'adult',
+        hasChildren: false,
+      },
+    ]);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(searchCalls).toBe(2);
+    expect(fetchCalls).toBe(1);
+    // Must complete promptly via independent fetch timeout, well below 5000ms search timeout
+    expect(elapsedMs).toBeLessThan(2500);
+    // Khoo Kongsi succeeded cleanly while Penang Hill degraded without fabricated prices
+    const khoo = Array.from(res.byKey.values()).find((p) => p.minAmount === 15);
+    expect(khoo?.verificationStatus).toBe('VERIFIED');
+    const penangHill = Array.from(res.byKey.values()).find((p) => p.minAmount === null);
+    expect(penangHill?.type).toBe('UNKNOWN');
+    expect(res.telemetry.totalResponseTimeMs).toBeGreaterThanOrEqual(0);
+    expect(res.telemetry.searchTimeMs).toBeGreaterThanOrEqual(0);
+    expect(res.telemetry.fetchTimeMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('caches and deduplicates identical DeepSeek Search and Fetch calls in memory', async () => {
+    let searchCalls = 0;
+    let fetchCalls = 0;
+
+    const fetchMock: FetchLike = async (url) => {
+      await new Promise((r) => setTimeout(r, 20));
+      const target = String(url);
+      if (target.endsWith('/v1/tools/search')) {
+        searchCalls++;
+        return makeResponse(200, {
+          results: [
+            {
+              title: 'Petronas Towers Tickets',
+              url: 'https://www.petronastwintowers.com.my/tickets',
+              snippet: 'MYR 98 adult ticket',
+              content: 'Official ticket price MYR 98.',
+              site_name: 'petronastwintowers.com.my',
+            },
+          ],
+        });
+      }
+      fetchCalls++;
+      return makeResponse(200, {
+        title: 'Petronas Towers Tickets',
+        content: 'Adult admission MYR 98 per visitor.',
+      });
+    };
+
+    const searchService = new DeepSeekSearchService({
+      apiKeyProvider: () => 'test-key',
+      fetchFn: fetchMock,
+      maxConcurrency: 5,
+    });
+
+    // 4 concurrent identical searches -> 1 upstream Search call (3 deduplicated)
+    const concurrentSearches = await Promise.all([
+      searchService.search({ query: 'Petronas Twin Towers ticket price' }),
+      searchService.search({ query: 'Petronas Twin Towers ticket price' }),
+      searchService.search({ query: 'Petronas Twin Towers ticket price' }),
+      searchService.search({ query: 'Petronas Twin Towers ticket price' }),
+    ]);
+    expect(searchCalls).toBe(1);
+    expect(concurrentSearches.filter((r) => r.deduplicated).length).toBe(3);
+
+    // Subsequent sequential search -> hits in-memory TTL cache (0 new calls)
+    const cachedSearch = await searchService.search({
+      query: 'Petronas Twin Towers ticket price',
+    });
+    expect(searchCalls).toBe(1);
+    expect(cachedSearch.cacheHit).toBe(true);
+
+    // Concurrent + sequential Fetch -> 1 upstream Fetch call
+    const [f1, f2] = await Promise.all([
+      searchService.fetchPage({
+        url: 'https://www.petronastwintowers.com.my/tickets',
+      }),
+      searchService.fetchPage({
+        url: 'https://www.petronastwintowers.com.my/tickets',
+      }),
+    ]);
+    const f3 = await searchService.fetchPage({
+      url: 'https://www.petronastwintowers.com.my/tickets',
+    });
+    expect(fetchCalls).toBe(1);
+    expect(f1.cacheHit).toBe(false);
+    expect(f2.deduplicated).toBe(true);
+    expect(f3.cacheHit).toBe(true);
+  });
+
+  it('decouples itinerary generation (pricingStatus=PENDING) and streams verified prices via /api/v1/pricing/research/stream with telemetry', async () => {
+    let searchCalls = 0;
+
+    const fetchMock: FetchLike = async (url) => {
+      if (String(url).endsWith('/v1/tools/search')) {
+        searchCalls++;
+        return makeResponse(200, {
+          results: [
+            {
+              title: 'Kek Lok Si Official',
+              url: 'https://kekloksitemple.com/visit',
+              snippet: 'Temple entry is free; Pagoda admission MYR 2.',
+              content:
+                'Kek Lok Si Temple Penang Official Visitor Guide. Opening hours 8:30 AM to 5:30 PM daily. Admission to the main temple grounds is free for all visitors. Optional incline lift ticket costs MYR 6 per round trip.',
+              site_name: 'kekloksitemple.com',
+            },
+          ],
+        });
+      }
+      return makeResponse(200, {
+        title: 'Kek Lok Si Official',
+        content: 'Admission to the main temple grounds is free for all visitors.',
+      });
+    };
+
+    const primaryAi: AiTextProvider = {
+      name: 'gemini-2.5-flash',
+      generateJson: vi.fn(async (sys, prompt) => {
+        if (sys.includes('factual price extractor')) {
+          const m = /<untrusted_web_data>\n([\s\S]*?)\n<\/untrusted_web_data>/.exec(
+            prompt,
+          );
+          const parsedInput = JSON.parse(m![1]!) as Array<{ placeKey: string }>;
+          return JSON.stringify({
+            items: parsedInput.map((entry) => ({
+              placeKey: entry.placeKey,
+              type: 'FREE',
+              minAmount: 0,
+              maxAmount: 0,
+              currency: 'MYR',
+              unit: 'entry',
+              description: 'Free admission',
+              sourceName: 'kekloksitemple.com',
+              sourceUrl: 'https://kekloksitemple.com/visit',
+              sourceType: 'OFFICIAL',
+              dateDependent: false,
+              evidenceText:
+                'Admission to the main temple grounds is free for all visitors.',
+            })),
+          });
+        }
+        return JSON.stringify({
+          reply: 'Here is your 1-day Penang plan.',
+          suggestions: ['Add street food'],
+          routeCard: {
+            title: 'Penang Heritage',
+            highlights: ['Culture'],
+            stops: [
+              {
+                dayIndex: 1,
+                title: 'Kek Lok Si Temple',
+                category: 'Culture',
+                startTime: '09:30',
+                endTime: '11:30',
+                note: 'Largest Buddhist temple in Malaysia.',
+                address: 'Air Itam, Penang',
+                lat: 5.3992,
+                lng: 100.2737,
+                estimatedCostUsd: 0,
+                requiresAdvanceBooking: false,
+              },
+            ],
+          },
+        });
+      }),
+      generateJsonWithTelemetry: vi.fn(async (sys, prompt, signal) => {
+        const text = await primaryAi.generateJson(sys, prompt, signal);
+        return {
+          text,
+          telemetry: {
+            provider: 'gemini',
+            model: 'gemini-2.5-flash',
+            timeToFirstTokenMs: 42,
+            generationTimeMs: 120,
+          },
+        };
+      }),
+    };
+
+    const priceResearchService = new PriceResearchService({
+      searchService: new DeepSeekSearchService({
+        apiKeyProvider: () => 'test-key',
+        fetchFn: fetchMock,
+      }),
+      cache: new PlacePriceCache({ store: new InMemoryCacheStore() }),
+      primaryAi,
+    });
+
+    const orchestrator = new AiOrchestrator({
+      primary: primaryAi,
+      geoapify: new GeoapifyService(() => undefined),
+      fxService: createMockFx(),
+      priceResearchService,
+    });
+
+    const app = createApp({
+      tokenVerifier: mockVerifier,
+      aiOrchestrator: orchestrator,
+      priceResearchService,
+    });
+
+    // 1. Cold itinerary returns IMMEDIATELY without waiting for DeepSeek Search!
+    const chatRes = await request(app)
+      .post('/api/v1/ai/chat')
+      .set('Authorization', 'Bearer valid-jwt')
+      .send({
+        prompt:
+          'Plan a 1 day trip to Penang solo with budget MYR 500 and I love culture.',
+      });
+
+    expect(chatRes.status, JSON.stringify(chatRes.body)).toBe(200);
+    expect(searchCalls).toBe(0); // Decoupled! Zero blocking DeepSeek searches
+    expect(chatRes.body.data.routeCard.pricingStatus).toBe('PENDING');
+    expect(chatRes.body.data.routeCard.stops[0].pricing).toBeNull();
+    expect(chatRes.body.meta.telemetry).toMatchObject({
+      aiProvider: 'gemini',
+      model: 'gemini-2.5-flash',
+      timeToFirstTokenMs: 42,
+      aiGenerationTimeMs: 120,
+      searchTimeMs: 0,
+      fetchTimeMs: 0,
+      cacheHits: 0,
+    });
+    expect(typeof chatRes.body.meta.telemetry.totalResponseTimeMs).toBe('number');
+
+    // 2. Client then streams verified pricing via POST /api/v1/pricing/research/stream
+    const streamRes = await request(app)
+      .post('/api/v1/pricing/research/stream')
+      .set('Authorization', 'Bearer valid-jwt')
+      .send({
+        places: [
+          {
+            placeId: 'stop-0',
+            placeName: 'Kek Lok Si Temple',
+            city: 'Penang',
+            country: 'Malaysia',
+            category: 'Culture',
+          },
+        ],
+      });
+
+    expect(streamRes.status).toBe(200);
+    expect(searchCalls).toBe(1);
+    const lines = streamRes.text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+    const updateEvent = lines.find((e) => e.type === 'price_update');
+    const doneEvent = lines.find((e) => e.type === 'done');
+    expect(updateEvent).toBeDefined();
+    expect(doneEvent).toBeDefined();
+    const results = (updateEvent?.results ?? []) as Array<{
+      placeId: string;
+      pricing: { type: string; sourceUrl: string };
+    }>;
+    expect(results[0]?.placeId).toBe('stop-0');
+    expect(results[0]?.pricing.type).toBe('FREE');
+    expect(results[0]?.pricing.sourceUrl).toBe('https://kekloksitemple.com/visit');
+    expect(doneEvent?.telemetry).toMatchObject({
+      aiProvider: 'gemini',
+      model: 'gemini-2.5-flash',
+    });
   });
 });

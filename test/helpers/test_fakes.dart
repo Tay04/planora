@@ -1524,6 +1524,18 @@ class FakeAskAiRepository implements AskAiRepository {
     researchPricingCalls++;
     return const {};
   }
+
+  @override
+  Stream<Map<String, PlacePricing>> researchPlacePricingStream({
+    required List<Map<String, dynamic>> places,
+    CancelToken? cancelToken,
+  }) async* {
+    final res = await researchPlacePricing(
+      places: places,
+      cancelToken: cancelToken,
+    );
+    if (res.isNotEmpty) yield res;
+  }
 }
 
 class FakeGeoWeatherRepository implements GeoWeatherRepository {

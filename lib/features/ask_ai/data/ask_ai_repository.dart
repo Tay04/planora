@@ -510,6 +510,29 @@ class AiStopDraft {
     );
   }
 
+  AiStopDraft copyWith({
+    int? dayIndex,
+    PlacePricing? pricing,
+  }) {
+    return AiStopDraft(
+      dayIndex: dayIndex ?? this.dayIndex,
+      title: title,
+      category: category,
+      startTime: startTime,
+      endTime: endTime,
+      note: note,
+      address: address,
+      lat: lat,
+      lng: lng,
+      estimatedCostMinor: estimatedCostMinor,
+      estimatedCostUsd: estimatedCostUsd,
+      requiresAdvanceBooking: requiresAdvanceBooking,
+      imageUrl: imageUrl,
+      pricing: pricing ?? this.pricing,
+      transitToNext: transitToNext,
+    );
+  }
+
   Map<String, dynamic> toMap() => {
         'dayIndex': dayIndex,
         'title': title,
@@ -621,6 +644,7 @@ class AiRouteCard {
     this.weatherNotice,
     this.dateFlexibilityNote,
     this.pacingNote,
+    this.pricingStatus = 'COMPLETE',
     required this.highlights,
     required this.stops,
   });
@@ -641,10 +665,44 @@ class AiRouteCard {
   final String? weatherNotice;
   final String? dateFlexibilityNote;
   final String? pacingNote;
+
+  /// 'PENDING' when decoupled async DeepSeek pricing lookup is still needed
+  /// for uncached stops; 'COMPLETE' once all stops are hydrated.
+  final String pricingStatus;
   final List<String> highlights;
   final List<AiStopDraft> stops;
 
   bool get isFlexible => travelDateMode == TravelDateMode.flexibleDuration;
+
+  bool get hasPendingPricing =>
+      pricingStatus == 'PENDING' && stops.any((s) => s.pricing == null);
+
+  AiRouteCard copyWith({
+    String? pricingStatus,
+    List<AiStopDraft>? stops,
+  }) {
+    return AiRouteCard(
+      title: title,
+      city: city,
+      country: country,
+      countryCode: countryCode,
+      travelDateMode: travelDateMode,
+      startDate: startDate,
+      endDate: endDate,
+      tripDuration: tripDuration,
+      preferredTravelPeriod: preferredTravelPeriod,
+      days: days,
+      currency: currency,
+      totalEstimatedBudgetMinor: totalEstimatedBudgetMinor,
+      budgetSummary: budgetSummary,
+      weatherNotice: weatherNotice,
+      dateFlexibilityNote: dateFlexibilityNote,
+      pacingNote: pacingNote,
+      pricingStatus: pricingStatus ?? this.pricingStatus,
+      highlights: highlights,
+      stops: stops ?? this.stops,
+    );
+  }
 
   String get formattedBudget =>
       '$currency ${(totalEstimatedBudgetMinor / 100.0).toStringAsFixed(0)}';
@@ -687,6 +745,7 @@ class AiRouteCard {
       weatherNotice: map['weatherNotice'] as String?,
       dateFlexibilityNote: map['dateFlexibilityNote'] as String?,
       pacingNote: map['pacingNote'] as String?,
+      pricingStatus: (map['pricingStatus'] as String?) ?? 'COMPLETE',
       highlights: List<String>.from(map['highlights'] ?? const <String>[]),
       stops: rawStops
           .whereType<Map<String, dynamic>>()
@@ -712,6 +771,7 @@ class AiRouteCard {
         'weatherNotice': weatherNotice,
         'dateFlexibilityNote': dateFlexibilityNote,
         if (pacingNote != null) 'pacingNote': pacingNote,
+        'pricingStatus': pricingStatus,
         'highlights': highlights,
         'stops': stops.map((s) => s.toMap()).toList(),
       };
@@ -877,6 +937,36 @@ class AiChatMessage {
   final Uint8List? localImageBytes;
 
   bool get isUser => role == 'user';
+
+  AiChatMessage copyWith({
+    AiRouteCard? routeCard,
+  }) {
+    return AiChatMessage(
+      id: id,
+      role: role,
+      text: text,
+      createdAt: createdAt,
+      suggestions: suggestions,
+      uiAction: uiAction,
+      currencyOptions: currencyOptions,
+      experienceOptions: experienceOptions,
+      prefillHint: prefillHint,
+      destinationRecommendations: destinationRecommendations,
+      attractions: attractions,
+      pricingCards: pricingCards,
+      sources: sources,
+      intent: intent,
+      responseType: responseType,
+      preferencesStatus: preferencesStatus,
+      pendingRequestPrompt: pendingRequestPrompt,
+      applyMode: applyMode,
+      routeCard: routeCard ?? this.routeCard,
+      provider: provider,
+      fallbackUsed: fallbackUsed,
+      imageUrl: imageUrl,
+      localImageBytes: localImageBytes,
+    );
+  }
 
   factory AiChatMessage.fromMap(Map<String, dynamic> map) {
     final rawCreated = map['createdAt'];
@@ -1098,6 +1188,23 @@ abstract class AskAiRepository {
     required List<Map<String, dynamic>> places,
     CancelToken? cancelToken,
   });
+
+  /// Progressive streaming variant of [researchPlacePricing] that yields chunks
+  /// of verified place pricing as each batch resolves. Defaults to yielding the
+  /// single batch result from [researchPlacePricing] so test fakes stay compatible.
+  Stream<Map<String, PlacePricing>> researchPlacePricingStream({
+    required List<Map<String, dynamic>> places,
+    CancelToken? cancelToken,
+  }) async* {
+    if (places.isEmpty) return;
+    final res = await researchPlacePricing(
+      places: places,
+      cancelToken: cancelToken,
+    );
+    if (res.isNotEmpty) {
+      yield res;
+    }
+  }
 }
 
 /// Live Ask AI repository calling Express BFF `/api/v1/ai/chat/stream`
@@ -1273,5 +1380,63 @@ class LiveAskAiRepository implements AskAiRepository {
       }
     }
     return out;
+  }
+
+  /// Streams progressive verified pricing updates from
+  /// `POST /api/v1/pricing/research/stream` (NDJSON), with automatic fallback
+  /// to `POST /api/v1/pricing/research` if stream transport fails.
+  @override
+  Stream<Map<String, PlacePricing>> researchPlacePricingStream({
+    required List<Map<String, dynamic>> places,
+    CancelToken? cancelToken,
+  }) async* {
+    if (places.isEmpty) return;
+    var receivedAny = false;
+    try {
+      await for (final event in _api.postNdjsonStream(
+        '/api/v1/pricing/research/stream',
+        body: {'places': places},
+        cancelToken: cancelToken,
+      )) {
+        final type = event['type'] as String?;
+        if (type == 'price_update') {
+          final rawResults = event['results'] as List<dynamic>? ?? const [];
+          final chunk = <String, PlacePricing>{};
+          for (final entry in rawResults.whereType<Map<String, dynamic>>()) {
+            final key = (entry['placeId'] as String?)?.trim().isNotEmpty == true
+                ? (entry['placeId'] as String).trim()
+                : (entry['placeName'] as String?)?.trim().toLowerCase() ?? '';
+            final pMap = entry['pricing'] as Map<String, dynamic>?;
+            if (key.isNotEmpty && pMap != null) {
+              chunk[key] = PlacePricing.fromMap(pMap);
+            }
+          }
+          if (chunk.isNotEmpty) {
+            receivedAny = true;
+            yield chunk;
+          }
+        } else if (type == 'error') {
+          break;
+        }
+      }
+    } on ApiException catch (e) {
+      if (e.code == 'GENERATION_CANCELLED') rethrow;
+      if (!receivedAny) {
+        final fallback = await researchPlacePricing(
+          places: places,
+          cancelToken: cancelToken,
+        );
+        if (fallback.isNotEmpty) yield fallback;
+      }
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) return;
+      if (!receivedAny) {
+        final fallback = await researchPlacePricing(
+          places: places,
+          cancelToken: cancelToken,
+        );
+        if (fallback.isNotEmpty) yield fallback;
+      }
+    }
   }
 }

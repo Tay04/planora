@@ -1,5 +1,8 @@
 import { env } from '../../config/env.js';
+import { TtlLruCache } from '../../utils/ttlCache.js';
 import type { FetchLike } from '../geo/geoapify.js';
+
+const MINUTE_MS = 60 * 1000;
 
 export type DeepSeekErrorCode =
   | 'INVALID_REQUEST'
@@ -45,6 +48,8 @@ export interface DeepSeekSearchResponse {
   results: DeepSeekSearchResult[];
   statusCode: number;
   durationMs: number;
+  cacheHit?: boolean;
+  deduplicated?: boolean;
 }
 
 export interface DeepSeekFetchResponse {
@@ -53,6 +58,8 @@ export interface DeepSeekFetchResponse {
   content: string;
   statusCode: number;
   durationMs: number;
+  cacheHit?: boolean;
+  deduplicated?: boolean;
 }
 
 export interface DeepSeekBalanceInfo {
@@ -82,6 +89,8 @@ export interface DeepSeekSearchServiceOptions {
   maxResults?: number;
   maxConcurrency?: number;
   timeoutMs?: number;
+  /** Independent timeout for optional DeepSeek Fetch calls (defaults to env.FETCH_TIMEOUT_MS). */
+  fetchTimeoutMs?: number;
   dailySearchLimit?: number;
   dailyFetchLimit?: number;
   maxCostUsd?: number;
@@ -89,7 +98,11 @@ export interface DeepSeekSearchServiceOptions {
   estimatedFetchCostUsd?: number;
   fetchFn?: FetchLike;
   maxRetries?: number;
+  /** Independent retry count for optional DeepSeek Fetch calls (defaults to 0 to fail fast). */
+  fetchMaxRetries?: number;
   retryBaseDelayMs?: number;
+  /** Enable in-memory search/fetch response caching and in-flight deduplication (default true). */
+  cacheEnabled?: boolean;
 }
 
 /**
@@ -276,6 +289,7 @@ export class DeepSeekSearchService {
   private readonly enabled: boolean;
   private readonly defaultMaxResults: number;
   private readonly timeoutMs: number;
+  private readonly fetchTimeoutMs: number;
   private readonly dailySearchLimit: number;
   private readonly dailyFetchLimit: number;
   private readonly maxCostUsd: number;
@@ -283,8 +297,26 @@ export class DeepSeekSearchService {
   private readonly estimatedFetchCostUsd: number;
   private readonly fetchFn: FetchLike;
   private readonly maxRetries: number;
+  private readonly fetchMaxRetries: number;
   private readonly retryBaseDelayMs: number;
+  private readonly cacheEnabled: boolean;
   private readonly queue: AsyncConcurrencyQueue;
+  private readonly searchCache = new TtlLruCache<DeepSeekSearchResponse>(
+    10 * MINUTE_MS,
+    400,
+  );
+  private readonly fetchCache = new TtlLruCache<DeepSeekFetchResponse>(
+    15 * MINUTE_MS,
+    300,
+  );
+  private readonly inFlightSearch = new Map<
+    string,
+    Promise<DeepSeekSearchResponse>
+  >();
+  private readonly inFlightFetch = new Map<
+    string,
+    Promise<DeepSeekFetchResponse>
+  >();
 
   private usageDateUtc = _todayUtc();
   private searchCount = 0;
@@ -299,6 +331,9 @@ export class DeepSeekSearchService {
     this.enabled = options.enabled ?? env.DEEPSEEK_SEARCH_ENABLED;
     this.defaultMaxResults = options.maxResults ?? env.SEARCH_MAX_RESULTS;
     this.timeoutMs = options.timeoutMs ?? env.SEARCH_TIMEOUT_MS;
+    this.fetchTimeoutMs =
+      options.fetchTimeoutMs ??
+      Math.min(this.timeoutMs, env.FETCH_TIMEOUT_MS);
     this.dailySearchLimit = options.dailySearchLimit ?? env.SEARCH_DAILY_LIMIT;
     this.dailyFetchLimit = options.dailyFetchLimit ?? env.FETCH_DAILY_LIMIT;
     this.maxCostUsd = options.maxCostUsd ?? env.SEARCH_MAX_COST_USD;
@@ -307,7 +342,9 @@ export class DeepSeekSearchService {
     this.estimatedFetchCostUsd = options.estimatedFetchCostUsd ?? 0.001;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.maxRetries = options.maxRetries ?? 2;
+    this.fetchMaxRetries = options.fetchMaxRetries ?? 0;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 350;
+    this.cacheEnabled = options.cacheEnabled ?? true;
     this.queue = new AsyncConcurrencyQueue(
       Math.max(1, options.maxConcurrency ?? env.SEARCH_MAX_CONCURRENCY),
     );
@@ -421,8 +458,31 @@ export class DeepSeekSearchService {
       50,
     );
     const needContent = params.needContent ?? true;
+    const cacheKey = `${query.toLowerCase()}|${count}|${needContent ? '1' : '0'}`;
 
-    return this.queue.run(async () => {
+    if (this.cacheEnabled) {
+      const cached = this.searchCache.get(cacheKey);
+      if (cached) {
+        return {
+          ...cached,
+          durationMs: 0,
+          cacheHit: true,
+          deduplicated: false,
+        };
+      }
+      const existing = this.inFlightSearch.get(cacheKey);
+      if (existing) {
+        const res = await existing;
+        return {
+          ...res,
+          durationMs: 0,
+          cacheHit: true,
+          deduplicated: true,
+        };
+      }
+    }
+
+    const work = this.queue.run(async () => {
       this._guardQuotaAndBalance('search');
       const startedAt = Date.now();
       const body: Record<string, unknown> = {
@@ -507,28 +567,76 @@ export class DeepSeekSearchService {
         durationMs,
       });
 
-      return {
+      const response: DeepSeekSearchResponse = {
         query,
         results,
         statusCode: res.status,
         durationMs,
+        cacheHit: false,
+        deduplicated: false,
       };
+      if (this.cacheEnabled && results.length > 0) {
+        this.searchCache.set(cacheKey, response);
+      }
+      return response;
     }, params.signal);
+
+    if (this.cacheEnabled) {
+      this.inFlightSearch.set(cacheKey, work);
+      try {
+        return await work;
+      } finally {
+        if (this.inFlightSearch.get(cacheKey) === work) {
+          this.inFlightSearch.delete(cacheKey);
+        }
+      }
+    }
+
+    return work;
   }
 
   /**
    * Calls official POST /v1/tools/fetch for a single validated URL obtained from Search API.
-   * Never attempts to bypass website access restrictions or fetch private network addresses.
+   * Uses an independent shorter timeout (`fetchTimeoutMs`) and fail-fast retry policy so a
+   * slow webpage never stalls other places or blocks AI responses.
    */
   async fetchPage(params: {
     url: string;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<DeepSeekFetchResponse> {
     const validatedUrl = validateSafePublicHttpUrl(params.url).toString();
     const apiKey = this._requireApiKey();
     this._guardQuotaAndBalance('fetch');
 
-    return this.queue.run(async () => {
+    if (this.cacheEnabled) {
+      const cached = this.fetchCache.get(validatedUrl);
+      if (cached) {
+        return {
+          ...cached,
+          durationMs: 0,
+          cacheHit: true,
+          deduplicated: false,
+        };
+      }
+      const existing = this.inFlightFetch.get(validatedUrl);
+      if (existing) {
+        const res = await existing;
+        return {
+          ...res,
+          durationMs: 0,
+          cacheHit: true,
+          deduplicated: true,
+        };
+      }
+    }
+
+    const effectiveFetchTimeoutMs = Math.max(
+      500,
+      params.timeoutMs ?? this.fetchTimeoutMs,
+    );
+
+    const work = this.queue.run(async () => {
       this._guardQuotaAndBalance('fetch');
       const startedAt = Date.now();
 
@@ -545,6 +653,7 @@ export class DeepSeekSearchService {
         },
         'fetch',
         params.signal,
+        effectiveFetchTimeoutMs,
       );
 
       this.fetchCount++;
@@ -572,16 +681,36 @@ export class DeepSeekSearchService {
         httpStatus: res.status,
         contentLength: content.length,
         durationMs,
+        timeoutMs: effectiveFetchTimeoutMs,
       });
 
-      return {
+      const response: DeepSeekFetchResponse = {
         url: validatedUrl,
         title,
         content,
         statusCode: res.status,
         durationMs,
+        cacheHit: false,
+        deduplicated: false,
       };
+      if (this.cacheEnabled && content.length > 0) {
+        this.fetchCache.set(validatedUrl, response);
+      }
+      return response;
     }, params.signal);
+
+    if (this.cacheEnabled) {
+      this.inFlightFetch.set(validatedUrl, work);
+      try {
+        return await work;
+      } finally {
+        if (this.inFlightFetch.get(validatedUrl) === work) {
+          this.inFlightFetch.delete(validatedUrl);
+        }
+      }
+    }
+
+    return work;
   }
 
   private _requireApiKey(): string {
@@ -665,9 +794,14 @@ export class DeepSeekSearchService {
     init: RequestInit,
     kind: 'search' | 'fetch',
     parentSignal?: AbortSignal,
+    timeoutMsOverride?: number,
   ): Promise<{ res: Response; text: string }> {
     let lastError: DeepSeekApiError | null = null;
-    const totalAttempts = 1 + Math.max(0, this.maxRetries);
+    const retriesForKind =
+      kind === 'fetch' ? this.fetchMaxRetries : this.maxRetries;
+    const totalAttempts = 1 + Math.max(0, retriesForKind);
+    const effectiveTimeoutMs =
+      timeoutMsOverride ?? (kind === 'fetch' ? this.fetchTimeoutMs : this.timeoutMs);
 
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
       if (parentSignal?.aborted) {
@@ -680,7 +814,12 @@ export class DeepSeekSearchService {
       }
 
       try {
-        const { res, text } = await this._rawRequest(url, init, parentSignal);
+        const { res, text } = await this._rawRequest(
+          url,
+          init,
+          parentSignal,
+          effectiveTimeoutMs,
+        );
         if (res.ok) {
           return { res, text };
         }
@@ -724,6 +863,7 @@ export class DeepSeekSearchService {
     url: string,
     init: RequestInit,
     parentSignal?: AbortSignal,
+    timeoutMs = this.timeoutMs,
   ): Promise<{ res: Response; text: string }> {
     const controller = new AbortController();
     let timedOut = false;
@@ -731,7 +871,7 @@ export class DeepSeekSearchService {
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, this.timeoutMs);
+    }, timeoutMs);
 
     const onParentAbort = () => controller.abort();
     parentSignal?.addEventListener('abort', onParentAbort, { once: true });
@@ -756,7 +896,7 @@ export class DeepSeekSearchService {
         throw new DeepSeekApiError(
           504,
           'TIMEOUT',
-          `DeepSeek API request timed out after ${this.timeoutMs}ms.`,
+          `DeepSeek API request timed out after ${timeoutMs}ms.`,
           true,
         );
       }

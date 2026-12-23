@@ -214,6 +214,12 @@ class _ScriptedAskAiRepository implements AskAiRepository {
     CancelToken? cancelToken,
   }) async =>
       const {};
+
+  @override
+  Stream<Map<String, PlacePricing>> researchPlacePricingStream({
+    required List<Map<String, dynamic>> places,
+    CancelToken? cancelToken,
+  }) async* {}
 }
 
 void main() {

@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { env } from '../../config/env.js';
-import type { AiTextProvider } from './schemas.js';
+import type { AiCallTelemetry, AiTextProvider } from './schemas.js';
 
 export class ProviderError extends Error {
   constructor(
@@ -26,6 +26,13 @@ export class RequestCancelledError extends Error {
  * strict JSON response mode, 30-second timeout for multi-day itineraries, and AbortSignal cancellation.
  */
 export class GeminiProvider implements AiTextProvider {
+  /** Process-wide per-model cooldown until epoch ms after 503/429/404 so overloaded models do not stall every request. */
+  private static readonly modelCooldownUntil = new Map<string, number>();
+
+  static resetModelCooldowns(): void {
+    GeminiProvider.modelCooldownUntil.clear();
+  }
+
   readonly name: string;
   private readonly modelCandidates: string[];
 
@@ -50,6 +57,19 @@ export class GeminiProvider implements AiTextProvider {
     userPrompt: string,
     signal?: AbortSignal,
   ): Promise<string> {
+    const res = await this.generateJsonWithTelemetry(
+      systemPrompt,
+      userPrompt,
+      signal,
+    );
+    return res.text;
+  }
+
+  async generateJsonWithTelemetry(
+    systemPrompt: string,
+    userPrompt: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; telemetry: AiCallTelemetry }> {
     if (signal?.aborted) {
       throw new RequestCancelledError();
     }
@@ -61,11 +81,18 @@ export class GeminiProvider implements AiTextProvider {
 
     const ai = new GoogleGenAI({ apiKey });
     let lastError: ProviderError | null = null;
+    const orderedCandidates = this._prioritizeHealthyCandidates();
 
-    for (const modelId of this.modelCandidates) {
+    for (const modelId of orderedCandidates) {
       if (signal?.aborted) throw new RequestCancelledError();
       try {
-        return await this._callModel(ai, modelId, systemPrompt, userPrompt, signal);
+        return await this._callModelStreaming(
+          ai,
+          modelId,
+          systemPrompt,
+          userPrompt,
+          signal,
+        );
       } catch (err) {
         if (err instanceof RequestCancelledError) throw err;
         const pErr =
@@ -77,21 +104,39 @@ export class GeminiProvider implements AiTextProvider {
                 err instanceof Error ? err.message : 'Gemini API request failed.',
               );
         lastError = pErr;
-        // Try next active Gemini model candidate on 404 (retired), 503 (high demand), or 429 (quota)
+        // Try next active Gemini model candidate on 404 (retired), 503 (high demand), 429 (quota), or 504 (timeout)
         if (
           pErr.statusCode !== 404 &&
           pErr.statusCode !== 503 &&
-          pErr.statusCode !== 429
+          pErr.statusCode !== 429 &&
+          pErr.statusCode !== 504
         ) {
           throw pErr;
         }
+        const cooldownMs = pErr.statusCode === 404 ? 10 * 60_000 : 60_000;
+        GeminiProvider.modelCooldownUntil.set(modelId, Date.now() + cooldownMs);
         console.warn(
-          `[Planora AI] Gemini model "${modelId}" returned ${pErr.statusCode}, trying next active candidate...`,
+          `[Planora AI] Gemini model "${modelId}" returned ${pErr.statusCode}, cooling down ${Math.round(cooldownMs / 1000)}s and trying next active candidate...`,
         );
       }
     }
 
     throw lastError ?? new ProviderError(this.name, 502, 'Gemini request failed.');
+  }
+
+  private _prioritizeHealthyCandidates(): string[] {
+    const now = Date.now();
+    const healthy: string[] = [];
+    const cooling: string[] = [];
+    for (const id of this.modelCandidates) {
+      const until = GeminiProvider.modelCooldownUntil.get(id) ?? 0;
+      if (until > now) {
+        cooling.push(id);
+      } else {
+        healthy.push(id);
+      }
+    }
+    return [...healthy, ...cooling];
   }
 
   /**
@@ -222,30 +267,71 @@ export class GeminiProvider implements AiTextProvider {
     }
   }
 
-  private async _callModel(
+  private async _callModelStreaming(
     ai: GoogleGenAI,
     modelId: string,
     systemPrompt: string,
     userPrompt: string,
     signal?: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ text: string; telemetry: AiCallTelemetry }> {
+    const startedAt = Date.now();
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
 
+    const runStream = async (): Promise<{
+      text: string;
+      timeToFirstTokenMs: number;
+    }> => {
+      const stream = await ai.models.generateContentStream({
+        model: modelId,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+          temperature: 0.35,
+        },
+      });
+      let firstTokenAt: number | null = null;
+      const chunks: string[] = [];
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        const piece = chunk.text ?? '';
+        if (piece.length > 0) {
+          if (firstTokenAt === null) {
+            firstTokenAt = Date.now();
+          }
+          chunks.push(piece);
+        }
+      }
+      const text = chunks.join('').trim();
+      if (!text) {
+        throw new ProviderError(
+          modelId,
+          502,
+          `Gemini (${modelId}) returned an empty response.`,
+        );
+      }
+      return {
+        text,
+        timeToFirstTokenMs: Math.max(0, (firstTokenAt ?? Date.now()) - startedAt),
+      };
+    };
+
     try {
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: modelId,
-          contents: userPrompt,
-          config: {
-            systemInstruction: systemPrompt,
-            responseMimeType: 'application/json',
-            temperature: 0.35,
-          },
-        }),
+      const { text, timeToFirstTokenMs } = await Promise.race([
+        runStream(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new ProviderError(modelId, 504, `Gemini (${modelId}) request timed out after ${this.timeoutMs}ms.`)),
+            () =>
+              reject(
+                new ProviderError(
+                  modelId,
+                  504,
+                  `Gemini (${modelId}) request timed out after ${this.timeoutMs}ms.`,
+                ),
+              ),
             this.timeoutMs,
           );
           if (signal) {
@@ -255,11 +341,15 @@ export class GeminiProvider implements AiTextProvider {
         }),
       ]);
 
-      const text = response.text?.trim();
-      if (!text) {
-        throw new ProviderError(modelId, 502, `Gemini (${modelId}) returned an empty response.`);
-      }
-      return text;
+      return {
+        text,
+        telemetry: {
+          provider: 'gemini',
+          model: modelId,
+          timeToFirstTokenMs,
+          generationTimeMs: Math.max(0, Date.now() - startedAt),
+        },
+      };
     } finally {
       if (timer) clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);

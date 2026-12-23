@@ -50,9 +50,11 @@ import {
   llmFollowUpOutputSchema,
   llmItineraryOutputSchema,
   verifiedDateConfigSchema,
+  type AiCallTelemetry,
   type AiChatRequest,
   type AiChatResponse,
   type AiGeneratePlanRequest,
+  type AiPerformanceTelemetry,
   type AiProgressEvent,
   type AiRouteCard,
   type AiRouteStop,
@@ -75,8 +77,10 @@ export interface OrchestratedAiResult {
   data: AiChatResponse;
   meta: {
     provider: string;
+    model?: string;
     cached: boolean;
     fallbackUsed: boolean;
+    telemetry?: AiPerformanceTelemetry;
   };
 }
 
@@ -730,6 +734,7 @@ export class AiOrchestrator {
       now?: Date;
     },
   ): Promise<OrchestratedAiResult> {
+    const requestStartedAt = Date.now();
     const checkCancelled = () => {
       if (ctx.signal?.aborted) {
         throw new RequestCancelledError();
@@ -811,63 +816,122 @@ export class AiOrchestrator {
     }
 
     // -------------------------------------------------------------------------
-    // Step 11 & 12: Place Grounding & Date-Accurate Weather Check
+    // Step 11 & 12: Parallel Place Grounding & Date-Accurate Weather Check
     // -------------------------------------------------------------------------
     ctx.emit('SEARCHING_PLACES', 'Searching for places and activities...');
-    checkCancelled();
-
-    let nearbyPlaces: PlaceSearchResult[] = [];
-    try {
-      const searchRes = await this.geoapify.searchPlaces({
-        query: `${destination} landmarks attractions`,
-        lat: state.destinationLat ?? undefined,
-        lng: state.destinationLng ?? undefined,
-        limit: 10,
-      });
-      nearbyPlaces = searchRes.data;
-    } catch {
-      nearbyPlaces = [];
-    }
-
-    ctx.emit('SEARCHING_PLACES', 'Finding restaurants within your budget...');
     checkCancelled();
 
     let weatherNotice: string | null = null;
     let dateFlexibilityNote: string | null = null;
 
-    if (state.travelDateMode === 'FLEXIBLE_DURATION') {
-      weatherNotice = null;
-      dateFlexibilityNote =
-        'Flexible itinerary: opening hours, seasonal availability, and weather depend on your final travel dates. Attractions flagged for advance booking should be reserved once you lock in dates.';
-    } else if (state.startDate) {
-      const todayStr = now.toISOString().slice(0, 10);
-      const daysUntilStart = diffDaysInclusive(todayStr, state.startDate) - 1;
-      if (daysUntilStart > 7) {
-        weatherNotice =
-          'Weather forecast is not yet available because your travel dates are beyond the 7-day forecast window.';
-      } else if (
-        this.openMeteo &&
-        state.destinationLat !== null &&
-        state.destinationLng !== null
-      ) {
-        try {
-          const wx = await this.openMeteo.getForecast({
-            lat: state.destinationLat,
-            lng: state.destinationLng,
-            date: state.startDate,
-          });
-          weatherNotice = `${wx.data.condition} (${Math.round(wx.data.minTempC)}°–${Math.round(wx.data.maxTempC)}°C): ${wx.data.rainAlert.summary}`;
-        } catch {
+    const geoSearchPromise: Promise<PlaceSearchResult[]> = this.geoapify
+      .searchPlaces({
+        query: `${destination} landmarks attractions`,
+        lat: state.destinationLat ?? undefined,
+        lng: state.destinationLng ?? undefined,
+        limit: 10,
+      })
+      .then((res) => res.data)
+      .catch(() => []);
+
+    const weatherPromise: Promise<void> = (async () => {
+      if (state.travelDateMode === 'FLEXIBLE_DURATION') {
+        weatherNotice = null;
+        dateFlexibilityNote =
+          'Flexible itinerary: opening hours, seasonal availability, and weather depend on your final travel dates. Attractions flagged for advance booking should be reserved once you lock in dates.';
+      } else if (state.startDate) {
+        const todayStr = now.toISOString().slice(0, 10);
+        const daysUntilStart = diffDaysInclusive(todayStr, state.startDate) - 1;
+        if (daysUntilStart > 7) {
           weatherNotice =
-            'Live weather forecast is temporarily unavailable for these dates.';
+            'Weather forecast is not yet available because your travel dates are beyond the 7-day forecast window.';
+        } else if (
+          this.openMeteo &&
+          state.destinationLat !== null &&
+          state.destinationLng !== null
+        ) {
+          try {
+            const wx = await this.openMeteo.getForecast({
+              lat: state.destinationLat,
+              lng: state.destinationLng,
+              date: state.startDate,
+            });
+            weatherNotice = `${wx.data.condition} (${Math.round(wx.data.minTempC)}°–${Math.round(wx.data.maxTempC)}°C): ${wx.data.rainAlert.summary}`;
+          } catch {
+            weatherNotice =
+              'Live weather forecast is temporarily unavailable for these dates.';
+          }
         }
       }
-    }
+    })();
+
+    const [nearbyPlaces] = await Promise.all([geoSearchPromise, weatherPromise]);
+    checkCancelled();
 
     // Check 12h cache for identical complete planning parameters (bypass when explicitly refining)
     const cacheKey = this._buildCacheKey(state, ctx.travelTaste);
     const cachedCard = ctx.bypassCache ? undefined : this.cache.get(cacheKey);
     if (cachedCard) {
+      // Refresh any newly cached prices instantly (cache-only, 0ms DeepSeek network)
+      let hydratedCachedCard = cachedCard;
+      let priceCacheHits = 0;
+      if (this.priceResearchService) {
+        const effectiveTaste = _mergeTripAndProfileTaste(
+          state.tripPreferences,
+          ctx.travelTaste,
+        );
+        const hasChildren = Boolean(
+          effectiveTaste?.companions.some((c) => /family|kid|child/i.test(c)) ||
+            state.additionalPreferences.some((p) => /family|kid|child/i.test(p)),
+        );
+        const items: PlacePriceResearchItem[] = cachedCard.stops.map((s) => ({
+          placeName: s.title,
+          city: cachedCard.city,
+          country: cachedCard.country,
+          category: s.category,
+          travelDate: _dayDateForStop(state, s.dayIndex),
+          ticketType: 'adult',
+          hasChildren,
+        }));
+        const cachedPrices = await this.priceResearchService.lookupCachedPlaces(
+          items,
+          ctx.signal,
+        );
+        priceCacheHits = cachedPrices.cacheHits;
+        const updatedStops = cachedCard.stops.map((s, idx) => {
+          if (s.pricing != null) return s;
+          const k = this.priceResearchService!.buildItemKey(items[idx]!);
+          const found = cachedPrices.byKey.get(k);
+          return found ? { ...s, pricing: found } : s;
+        });
+        const anyMissing = updatedStops.some((s) => s.pricing == null);
+        hydratedCachedCard = {
+          ...cachedCard,
+          pricingStatus:
+            anyMissing && this.priceResearchService.isSearchEnabled
+              ? 'PENDING'
+              : 'COMPLETE',
+          stops: updatedStops,
+        };
+      }
+      const totalResponseTimeMs = Date.now() - requestStartedAt;
+      const telemetry: AiPerformanceTelemetry = {
+        aiProvider: 'cache',
+        model: 'itinerary-cache',
+        timeToFirstTokenMs: 0,
+        aiGenerationTimeMs: 0,
+        searchTimeMs: 0,
+        fetchTimeMs: 0,
+        cacheHits: 1 + priceCacheHits,
+        totalResponseTimeMs,
+      };
+      console.log('[PlanoraPerformance]', {
+        stage: 'itinerary_generation',
+        ...telemetry,
+        stopCount: hydratedCachedCard.stops.length,
+        pricingStatus: hydratedCachedCard.pricingStatus,
+      });
+
       state.generationStatus = 'COMPLETED';
       ctx.emit('COMPLETED', 'Your itinerary is ready!');
       return {
@@ -879,12 +943,14 @@ export class AiOrchestrator {
           currencyOptions: [],
           prefillHint: null,
           destinationRecommendations: [],
-          routeCard: cachedCard,
+          routeCard: hydratedCachedCard,
         },
         meta: {
           provider: 'cache',
+          model: 'itinerary-cache',
           cached: true,
           fallbackUsed: false,
+          telemetry,
         },
       };
     }
@@ -912,81 +978,51 @@ export class AiOrchestrator {
     const llmOutput = generated.output;
     const providerName = generated.provider;
     const fallbackUsed = generated.fallbackUsed;
+    const llmTelemetry = generated.telemetry;
 
     checkCancelled();
 
     // -------------------------------------------------------------------------
-    // Step 16-19: Validate, Ground Coordinates, Research Live Place Prices & Budget Adjust
+    // Step 16-19: Ground Coordinates, Instant Cache-Only Pricing & Parallel Routing
+    // (Live DeepSeek Search/Fetch pricing is decoupled and streams asynchronously!)
     // -------------------------------------------------------------------------
-    ctx.emit('VALIDATING_ITINERARY', 'Checking real-time place prices and optimizing your plan...');
-    let verifiedCard = await this._buildVerifiedRouteCard({
-      state,
-      llmOutput,
-      nearbyPlaces,
-      snapshot,
-      weatherNotice,
-      dateFlexibilityNote,
-      totalBudgetUsd,
-      totalBudgetInBase,
-      travelTaste: ctx.travelTaste,
-      emit: ctx.emit,
-      signal: ctx.signal,
-    });
-    checkCancelled();
-
-    // Budget-aware adjustment using verified real-time ticket/menu prices:
-    // If verified paid costs exceed the user's per-person budget, swap costly paid
-    // stops for preference-aligned free/lower-cost alternatives WITHOUT altering real prices.
-    if (this.priceResearchService && verifiedCard.stops.some((s) => s.pricing != null)) {
-      const verifiedPaidUsd = await this._estimateVerifiedPaidPerPersonUsd(
-        verifiedCard.stops,
+    ctx.emit('VALIDATING_ITINERARY', 'Finalizing your route and schedule...');
+    const { routeCard: verifiedCard, priceCacheHits } =
+      await this._buildVerifiedRouteCard({
+        state,
+        llmOutput,
+        nearbyPlaces,
         snapshot,
-      );
-      if (verifiedPaidUsd > perPersonBudgetUsd * 1.15) {
-        ctx.emit(
-          'GENERATING_ITINERARY',
-          'Adjusting itinerary with budget-friendly and free attractions...',
-        );
-        try {
-          const priceSummaryLines = verifiedCard.stops
-            .map(
-              (s) =>
-                `- Day ${s.dayIndex}: ${s.title} (${s.category}) -> Verified price: ${s.pricing?.description ?? 'Price unavailable'}`,
-            )
-            .join('\n');
-          const rebalancePrompt = [
-            llmPrompt,
-            '',
-            `Verified Real-Time Prices Found (total verified paid items ≈ US$${verifiedPaidUsd.toFixed(0)}/person vs budget US$${perPersonBudgetUsd.toFixed(0)}/person):`,
-            priceSummaryLines,
-            'Your previous draft exceeded the user budget based on real verified prices. Replace the most expensive paid stops with real free-admission or lower-cost local places matching the user preferences. NEVER fabricate discounts or alter real ticket prices.',
-          ].join('\n');
-          const rebalanced = await this._runProvidersWithFallback(
-            rebalancePrompt,
-            ctx.signal,
-          );
-          verifiedCard = await this._buildVerifiedRouteCard({
-            state,
-            llmOutput: rebalanced.output,
-            nearbyPlaces,
-            snapshot,
-            weatherNotice,
-            dateFlexibilityNote,
-            totalBudgetUsd,
-            totalBudgetInBase,
-            travelTaste: ctx.travelTaste,
-            emit: ctx.emit,
-            signal: ctx.signal,
-          });
-        } catch (rebalanceErr) {
-          if (rebalanceErr instanceof RequestCancelledError) throw rebalanceErr;
-          // Keep verified first pass if rebalancing fails transiently
-        }
-      }
-    }
+        weatherNotice,
+        dateFlexibilityNote,
+        totalBudgetUsd,
+        totalBudgetInBase,
+        travelTaste: ctx.travelTaste,
+        emit: ctx.emit,
+        signal: ctx.signal,
+      });
     checkCancelled();
 
     this.cache.set(cacheKey, verifiedCard);
+
+    const totalResponseTimeMs = Date.now() - requestStartedAt;
+    const telemetry: AiPerformanceTelemetry = {
+      aiProvider: llmTelemetry.provider,
+      model: llmTelemetry.model,
+      timeToFirstTokenMs: llmTelemetry.timeToFirstTokenMs,
+      aiGenerationTimeMs: llmTelemetry.generationTimeMs,
+      searchTimeMs: 0, // Decoupled — live DeepSeek Search/Fetch executes asynchronously
+      fetchTimeMs: 0,
+      cacheHits: priceCacheHits,
+      totalResponseTimeMs,
+    };
+    console.log('[PlanoraPerformance]', {
+      stage: 'itinerary_generation',
+      ...telemetry,
+      fallbackUsed,
+      stopCount: verifiedCard.stops.length,
+      pricingStatus: verifiedCard.pricingStatus,
+    });
 
     state.generationStatus = 'COMPLETED';
     ctx.emit('COMPLETED', 'Your itinerary is ready!');
@@ -1005,8 +1041,10 @@ export class AiOrchestrator {
       },
       meta: {
         provider: providerName,
+        model: llmTelemetry.model,
         cached: false,
         fallbackUsed,
+        telemetry,
       },
     };
   }
@@ -1097,7 +1135,7 @@ export class AiOrchestrator {
         snapshot,
       );
 
-      verifiedCard = await this._buildVerifiedRouteCard({
+      const built = await this._buildVerifiedRouteCard({
         state,
         llmOutput: {
           reply: out.reply,
@@ -1117,6 +1155,7 @@ export class AiOrchestrator {
         emit: ctx.emit,
         signal: ctx.signal,
       });
+      verifiedCard = built.routeCard;
     }
 
     state.generationStatus = 'COMPLETED';
@@ -1240,7 +1279,6 @@ export class AiOrchestrator {
     const candidates = [
       cleanTitle,
       city ? `${cleanTitle}, ${city}` : null,
-      country ? `${cleanTitle}, ${country}` : null,
     ].filter((v): v is string => Boolean(v));
 
     const titleTokens = cleanTitle
@@ -1252,7 +1290,7 @@ export class AiOrchestrator {
     for (const candidate of candidates) {
       if (parentSignal?.aborted) return null;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
+      const timer = setTimeout(() => controller.abort(), 1200);
       try {
         const encoded = encodeURIComponent(candidate.replace(/\s+/g, '_'));
         const res = await this.imageFetch(
@@ -1819,8 +1857,10 @@ export class AiOrchestrator {
         },
         meta: {
           provider: 'deepseek-pricing',
+          model: result.telemetry.model,
           cached: result.summary.cacheHits > 0,
           fallbackUsed: false,
+          telemetry: result.telemetry,
         },
       };
     } catch (err) {
@@ -2207,22 +2247,54 @@ export class AiOrchestrator {
     output: LlmItineraryOutput;
     provider: string;
     fallbackUsed: boolean;
+    telemetry: AiCallTelemetry;
   }> {
     let primaryErrSummary = '';
-    // 1. Primary: Gemini (+ 1x Zod self-repair)
-    try {
-      const raw = await this.primary.generateJson(
+    const invokeProvider = async (
+      provider: AiTextProvider,
+      prompt: string,
+    ): Promise<{ raw: string; telemetry: AiCallTelemetry }> => {
+      const startedAt = Date.now();
+      if (provider.generateJsonWithTelemetry) {
+        const res = await provider.generateJsonWithTelemetry(
+          ITINERARY_SYSTEM_PROMPT,
+          prompt,
+          signal,
+        );
+        return { raw: res.text, telemetry: res.telemetry };
+      }
+      const raw = await provider.generateJson(
         ITINERARY_SYSTEM_PROMPT,
-        userPrompt,
+        prompt,
         signal,
       );
+      const genMs = Math.max(0, Date.now() - startedAt);
+      return {
+        raw,
+        telemetry: {
+          provider: provider.name.startsWith('groq') ? 'groq' : 'gemini',
+          model: provider.name.replace(/^groq:/, ''),
+          timeToFirstTokenMs: genMs,
+          generationTimeMs: genMs,
+        },
+      };
+    };
+
+    // 1. Primary: Gemini (+ 1x Zod self-repair)
+    try {
+      const { raw, telemetry } = await invokeProvider(this.primary, userPrompt);
       const parsed = await this._parseAndRepair(
         this.primary,
         userPrompt,
         raw,
         signal,
       );
-      return { output: parsed, provider: this.primary.name, fallbackUsed: false };
+      return {
+        output: parsed,
+        provider: telemetry.model || this.primary.name,
+        fallbackUsed: false,
+        telemetry,
+      };
     } catch (err) {
       if (err instanceof RequestCancelledError) throw err;
       primaryErrSummary = err instanceof Error ? err.message : String(err);
@@ -2235,11 +2307,8 @@ export class AiOrchestrator {
     // 2. Fallback: Groq (uses exact same state & schema rules + 1x Zod self-repair!)
     try {
       const compactPrompt = userPrompt.slice(0, 4800);
-      const rawFallback = await this.fallback.generateJson(
-        ITINERARY_SYSTEM_PROMPT,
-        compactPrompt,
-        signal,
-      );
+      const { raw: rawFallback, telemetry: fallbackTelemetry } =
+        await invokeProvider(this.fallback, compactPrompt);
       const parsedFallback = await this._parseAndRepair(
         this.fallback,
         compactPrompt,
@@ -2250,6 +2319,7 @@ export class AiOrchestrator {
         output: parsedFallback,
         provider: this.fallback.name,
         fallbackUsed: true,
+        telemetry: fallbackTelemetry,
       };
     } catch (err) {
       if (err instanceof RequestCancelledError) throw err;
@@ -2300,7 +2370,7 @@ export class AiOrchestrator {
     travelTaste?: TravelTasteInput;
     emit?: (status: AiProgressEvent['status'], message: string) => void;
     signal?: AbortSignal;
-  }): Promise<AiRouteCard> {
+  }): Promise<{ routeCard: AiRouteCard; priceCacheHits: number }> {
     const { state, llmOutput, snapshot } = params;
     const nearbyPlaces = params.nearbyPlaces ?? [];
     const dest = state.destination!;
@@ -2404,8 +2474,12 @@ export class AiOrchestrator {
       }),
     );
 
-    // Attach real-time DeepSeek Search/Fetch place-based pricing when configured
-    if (this.priceResearchService) {
+    // Instant cache-only pricing hydration + parallel per-day walking transit legs
+    // (Uncached stops stay `pricing: null` with `pricingStatus: 'PENDING'` so live
+    // DeepSeek Search/Fetch never blocks returning the itinerary!)
+    let priceCacheHits = 0;
+    const cacheHydratePromise = (async () => {
+      if (!this.priceResearchService) return;
       const effectiveTaste = _mergeTripAndProfileTaste(
         state.tripPreferences,
         params.travelTaste,
@@ -2424,16 +2498,14 @@ export class AiOrchestrator {
         hasChildren,
       }));
       try {
-        const researched = await this.priceResearchService.researchPlaces(
+        const cached = await this.priceResearchService.lookupCachedPlaces(
           researchItems,
-          {
-            signal: params.signal,
-            onProgress: (msg) => params.emit?.('SEARCHING_PLACES', msg),
-          },
+          params.signal,
         );
+        priceCacheHits = cached.cacheHits;
         for (let i = 0; i < groundedStops.length; i++) {
           const key = this.priceResearchService.buildItemKey(researchItems[i]!);
-          const found = researched.byKey.get(key) ?? null;
+          const found = cached.byKey.get(key) ?? null;
           if (found) {
             groundedStops[i] = {
               ...groundedStops[i]!,
@@ -2443,14 +2515,10 @@ export class AiOrchestrator {
         }
       } catch (pricingErr) {
         if (pricingErr instanceof RequestCancelledError) throw pricingErr;
-        console.warn(
-          '[Planora AI] Place pricing research failed (non-fatal):',
-          pricingErr instanceof Error ? pricingErr.message : String(pricingErr),
-        );
       }
-    }
+    })();
 
-    // Attach real walking transit legs per day
+    // Attach real walking transit legs per day IN PARALLEL
     const byDay = new Map<number, number[]>();
     groundedStops.forEach((s, idx) => {
       const list = byDay.get(s.dayIndex) ?? [];
@@ -2458,31 +2526,41 @@ export class AiOrchestrator {
       byDay.set(s.dayIndex, list);
     });
 
-    for (const indices of byDay.values()) {
-      if (indices.length < 2) continue;
-      const valid = indices
-        .map((i) => groundedStops[i]!)
-        .filter((s) => s.lat !== 0 || s.lng !== 0);
-      if (valid.length !== indices.length) continue;
+    const routingPromise = Promise.all(
+      Array.from(byDay.values()).map(async (indices) => {
+        if (indices.length < 2) return;
+        const valid = indices
+          .map((i) => groundedStops[i]!)
+          .filter((s) => s.lat !== 0 || s.lng !== 0);
+        if (valid.length !== indices.length) return;
 
-      const route = await this.geoapify.getRouteDirections(
-        valid.map((s) => ({ lat: s.lat, lng: s.lng, title: s.title })),
-        'walk',
-      );
-      route.data.legs.forEach((leg, legIdx) => {
-        const idx = indices[legIdx];
-        if (idx !== undefined && groundedStops[idx]) {
-          groundedStops[idx] = {
-            ...groundedStops[idx]!,
-            transitToNext: {
-              mode: leg.mode,
-              distanceM: leg.distanceM,
-              durationMin: leg.durationMin,
-            },
-          };
-        }
-      });
-    }
+        const route = await this.geoapify.getRouteDirections(
+          valid.map((s) => ({ lat: s.lat, lng: s.lng, title: s.title })),
+          'walk',
+        );
+        route.data.legs.forEach((leg, legIdx) => {
+          const idx = indices[legIdx];
+          if (idx !== undefined && groundedStops[idx]) {
+            groundedStops[idx] = {
+              ...groundedStops[idx]!,
+              transitToNext: {
+                mode: leg.mode,
+                distanceM: leg.distanceM,
+                durationMin: leg.durationMin,
+              },
+            };
+          }
+        });
+      }),
+    );
+
+    await Promise.all([cacheHydratePromise, routingPromise]);
+
+    const anyUnpriced = groundedStops.some((s) => s.pricing == null);
+    const pricingStatus: 'PENDING' | 'COMPLETE' =
+      anyUnpriced && Boolean(this.priceResearchService?.isSearchEnabled)
+        ? 'PENDING'
+        : 'COMPLETE';
 
     // Deterministic USD -> Destination & User Currency budget summary using the exact same snapshot
     const perPersonEstimatedUsd = groundedStops.reduce(
@@ -2528,24 +2606,28 @@ export class AiOrchestrator {
       city.trim() || country.trim() || llmOutput.routeCard.title.trim();
 
     return {
-      title: simpleTitle,
-      city,
-      country,
-      countryCode: state.countryCode ?? '',
-      travelDateMode: state.travelDateMode!,
-      startDate: isFlexible ? null : state.startDate,
-      endDate: isFlexible ? null : state.endDate,
-      tripDuration: days,
-      preferredTravelPeriod: state.preferredTravelPeriod,
-      days,
-      currency: snapshot.destinationCurrency,
-      totalEstimatedBudgetMinor: estimatedTotalDestMinor,
-      budgetSummary,
-      weatherNotice: params.weatherNotice,
-      dateFlexibilityNote: params.dateFlexibilityNote,
-      pacingNote: llmOutput.routeCard.pacingNote ?? null,
-      highlights: llmOutput.routeCard.highlights,
-      stops: groundedStops,
+      routeCard: {
+        title: simpleTitle,
+        city,
+        country,
+        countryCode: state.countryCode ?? '',
+        travelDateMode: state.travelDateMode!,
+        startDate: isFlexible ? null : state.startDate,
+        endDate: isFlexible ? null : state.endDate,
+        tripDuration: days,
+        preferredTravelPeriod: state.preferredTravelPeriod,
+        days,
+        currency: snapshot.destinationCurrency,
+        totalEstimatedBudgetMinor: estimatedTotalDestMinor,
+        budgetSummary,
+        weatherNotice: params.weatherNotice,
+        dateFlexibilityNote: params.dateFlexibilityNote,
+        pacingNote: llmOutput.routeCard.pacingNote ?? null,
+        highlights: llmOutput.routeCard.highlights,
+        pricingStatus,
+        stops: groundedStops,
+      },
+      priceCacheHits,
     };
   }
 
@@ -2616,46 +2698,6 @@ export class AiOrchestrator {
 
   clearCache(): void {
     this.cache.clear();
-  }
-
-  private async _estimateVerifiedPaidPerPersonUsd(
-    stops: AiRouteStop[],
-    snapshot: ExchangeRateSnapshot,
-  ): Promise<number> {
-    let totalUsd = 0;
-    for (const stop of stops) {
-      const p = stop.pricing;
-      if (
-        !p ||
-        p.type === 'FREE' ||
-        p.type === 'OPTIONAL' ||
-        p.type === 'UNKNOWN' ||
-        p.minAmount === null ||
-        p.minAmount <= 0 ||
-        !p.currency
-      ) {
-        continue;
-      }
-      const cur = p.currency.toUpperCase();
-      if (cur === 'USD') {
-        totalUsd += p.minAmount;
-      } else if (cur === snapshot.destinationCurrency.toUpperCase()) {
-        totalUsd += p.minAmount / snapshot.usdToDestinationRate;
-      } else if (cur === snapshot.baseCurrency.toUpperCase()) {
-        totalUsd += this.fxService.convertToUsd(p.minAmount, snapshot);
-      } else {
-        try {
-          const tempSnap = await this.fxService.createSnapshot({
-            baseCurrency: cur,
-            destinationCurrency: 'USD',
-          });
-          totalUsd += this.fxService.convertToUsd(p.minAmount, tempSnap);
-        } catch {
-          // Skip unconvertible currency without inventing an exchange rate
-        }
-      }
-    }
-    return Math.round(totalUsd * 100) / 100;
   }
 }
 

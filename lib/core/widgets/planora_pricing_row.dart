@@ -55,6 +55,7 @@ class PlanoraPricingRow extends StatelessWidget {
     super.key,
     required this.pricing,
     required this.category,
+    this.isLoading = false,
     this.onLogExpense,
     this.linkedExpenseCount = 0,
     this.onViewExpenses,
@@ -64,6 +65,7 @@ class PlanoraPricingRow extends StatelessWidget {
 
   final PlacePricing? pricing;
   final String category;
+  final bool isLoading;
   final VoidCallback? onLogExpense;
   final int linkedExpenseCount;
   final VoidCallback? onViewExpenses;
@@ -88,6 +90,49 @@ class PlanoraPricingRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = pricing;
+    if (isLoading) {
+      return Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Container(
+            key: const ValueKey('pricing-checking-indicator'),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 7 : 8,
+              vertical: compact ? 3 : 4,
+            ),
+            decoration: BoxDecoration(
+              color: PlanoraColors.accentSoft,
+              borderRadius: PlanoraRadii.tagBorder,
+              border: Border.all(color: PlanoraColors.accentBorder),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 10.5,
+                  height: 10.5,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: PlanoraColors.accentInk,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  'Checking price...',
+                  style: PlanoraTypography.monoTag.copyWith(
+                    fontSize: compact ? 10.5 : 11,
+                    color: PlanoraColors.accentInk,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     if (p == null && onLogExpense == null && linkedExpenseCount <= 0) {
       return const SizedBox.shrink();
     }
