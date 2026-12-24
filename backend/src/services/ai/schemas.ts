@@ -91,6 +91,10 @@ export const travelPlanningStateSchema = z.object({
   conversationId: z.string().max(128).default(''),
   userId: z.string().max(128).default(''),
   destination: z.string().max(120).nullable().default(null),
+  destinationCity: z.string().max(80).nullable().optional().default(null),
+  destinationCountry: z.string().max(80).nullable().optional().default(null),
+  destinationPlaceId: z.string().max(128).nullable().optional().default(null),
+  destinationLevel: z.enum(['COUNTRY', 'CITY', 'ATTRACTION']).nullable().optional().default(null),
   pendingCountryOnly: z.string().max(80).nullable().default(null),
   countryCode: z.string().max(4).nullable().default(null),
   destinationLat: z.number().min(-90).max(90).nullable().default(null),
@@ -102,16 +106,22 @@ export const travelPlanningStateSchema = z.object({
   preferredTravelPeriod: z.string().max(80).nullable().default(null),
   pendingDurationConfirmation: z.number().int().min(1).max(30).nullable().default(null),
   groupSize: z.number().int().min(1).max(50).nullable().default(null),
+  adultsCount: z.number().int().min(0).max(50).nullable().optional().default(null),
+  childrenCount: z.number().int().min(0).max(50).nullable().optional().default(null),
   budgetAmount: z.number().positive().max(1000000000).nullable().default(null),
   budgetCurrency: z.string().min(3).max(4).nullable().default(null),
   budgetCurrencySource: budgetCurrencySourceSchema.default('UNSET'),
   budgetType: budgetTypeSchema.nullable().default(null),
+  budgetIncludesAccommodation: z.boolean().nullable().optional().default(null),
+  budgetIncludesFlights: z.boolean().nullable().optional().default(null),
   destinationCurrency: z.string().min(3).max(4).nullable().default(null),
   budgetInUSD: z.number().nonnegative().nullable().default(null),
   travelInterests: z.array(travelInterestSchema).max(5).default([]),
   additionalPreferences: z.array(z.string().max(60)).max(12).default([]),
   /** Trip-scoped user-confirmed preference overrides (never overwrites Profile TravelTaste). */
   tripPreferences: travelTasteSchema.nullable().optional().default(null),
+  /** True once user explicitly confirms preferences for this trip (prevents re-injecting unchecked Profile items). */
+  tripPreferencesConfirmed: z.boolean().optional().default(false),
   /** Cities already recommended in this conversation so "Show More" never repeats them. */
   recommendedDestinations: z.array(z.string().max(120)).max(30).default([]),
   missingFields: z.array(z.string().max(40)).max(12).default([]),
@@ -297,6 +307,7 @@ export const selectedDestinationPayloadSchema = z.object({
   city: z.string().trim().min(1).max(80),
   country: z.string().trim().min(1).max(80),
   countryCode: z.string().trim().max(4).optional(),
+  placeId: z.string().trim().max(128).optional(),
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
   destinationCurrency: z.string().trim().min(3).max(4).optional(),
@@ -329,6 +340,7 @@ export const aiChatRequestSchema = z.object({
       companionLabel: z.string().trim().max(60).optional(),
       travelInterests: z.array(travelInterestSchema).optional(),
       tripPreferences: travelTasteSchema.optional(),
+      tripPreferencesConfirmed: z.boolean().optional(),
       budgetType: budgetTypeSchema.optional(),
       budgetCurrency: z.string().min(3).max(4).optional(),
       selectedDestination: selectedDestinationPayloadSchema.optional(),
@@ -381,10 +393,54 @@ export const aiGeneratePlanRequestSchema = z.object({
 });
 export type AiGeneratePlanRequest = z.infer<typeof aiGeneratePlanRequestSchema>;
 
-export const aiTransitSchema = z.object({
+export const transportPricingStatusSchema = z.enum([
+  'FREE',
+  'VERIFIED',
+  'ESTIMATED',
+  'UNAVAILABLE',
+]);
+export type TransportPricingStatus = z.infer<typeof transportPricingStatusSchema>;
+
+export const transportCostScopeSchema = z.enum([
+  'FREE',
+  'PER_PERSON',
+  'PER_VEHICLE',
+]);
+export type TransportCostScope = z.infer<typeof transportCostScopeSchema>;
+
+export const transportSegmentSchema = z.object({
+  dayIndex: z.number().int().min(1).max(30),
+  fromIndex: z.number().int().min(0).default(0),
+  toIndex: z.number().int().min(0).default(1),
+  fromTitle: z.string().trim().min(1).max(140),
+  toTitle: z.string().trim().min(1).max(140),
   mode: z.enum(['walk', 'drive', 'transit']).default('walk'),
+  modeLabel: z.string().trim().max(50).default('Walk'),
   distanceM: z.number().int().min(0),
   durationMin: z.number().int().min(1),
+  estimatedCostMinUserMinor: z.number().int().min(0).nullable().optional().default(null),
+  estimatedCostMaxUserMinor: z.number().int().min(0).nullable().optional().default(null),
+  costScope: transportCostScopeSchema.optional().default('FREE'),
+  pricingStatus: transportPricingStatusSchema.optional().default('FREE'),
+  reason: z.string().trim().max(260).optional().default(''),
+  sourceMethod: z.string().trim().max(180).optional().default(''),
+  sourceUrl: z.string().url().nullable().optional().default(null),
+  fxBasis: z.string().trim().max(120).nullable().optional().default(null),
+});
+export type TransportSegment = z.infer<typeof transportSegmentSchema>;
+
+export const aiTransitSchema = z.object({
+  mode: z.enum(['walk', 'drive', 'transit']).default('walk'),
+  modeLabel: z.string().trim().max(50).optional(),
+  distanceM: z.number().int().min(0),
+  durationMin: z.number().int().min(1),
+  reason: z.string().trim().max(260).optional(),
+  pricingStatus: transportPricingStatusSchema.optional(),
+  estimatedCostMinUserMinor: z.number().int().min(0).nullable().optional(),
+  estimatedCostMaxUserMinor: z.number().int().min(0).nullable().optional(),
+  costScope: transportCostScopeSchema.optional(),
+  sourceMethod: z.string().trim().max(180).optional(),
+  sourceUrl: z.string().url().nullable().optional(),
 });
 
 export const aiRouteStopSchema = z.object({
@@ -399,6 +455,17 @@ export const aiRouteStopSchema = z.object({
   lng: z.number().min(-180).max(180).default(0),
   /** Internal LLM estimate in USD (major units, e.g. 18.50) converted via FX service to local & user currencies. */
   estimatedCostUsd: z.number().min(0).max(50000).default(0),
+  /** Optional minimum & maximum preliminary USD estimate range when exact pricing is pending. */
+  estimatedCostMinUsd: z.number().min(0).max(50000).nullable().optional().default(null),
+  estimatedCostMaxUsd: z.number().min(0).max(50000).nullable().optional().default(null),
+  /** Estimated local transit cost in USD to reach the next stop (0 for walking). */
+  estimatedTransportCostUsd: z.number().min(0).max(5000).optional().default(0),
+  /** Whether stop cost applies per traveller or once for the shared group (e.g., hotel room, private taxi). */
+  costScope: z.enum(['PER_PERSON', 'SHARED_GROUP']).optional().default('PER_PERSON'),
+  /** Estimated activity duration in minutes. */
+  durationMin: z.number().int().min(10).max(720).nullable().optional().default(null),
+  /** Brief opening-hours or closed-day caveat when relevant. */
+  openingHoursNote: z.string().trim().max(180).nullable().optional().default(null),
   /** Deterministic server-converted minor units in destinationCurrency (e.g. 277500 for JPY 2775.00). */
   estimatedCostMinor: z.number().int().min(0).max(1000000000).default(0),
   requiresAdvanceBooking: z.boolean().default(false),
@@ -410,17 +477,63 @@ export const aiRouteStopSchema = z.object({
 });
 export type AiRouteStop = z.infer<typeof aiRouteStopSchema>;
 
+export const budgetStatusSchema = z.enum([
+  'WITHIN_BUDGET',
+  'MAY_EXCEED_BUDGET',
+  'OVER_BUDGET',
+  'INCOMPLETE_ESTIMATE',
+]);
+export type BudgetStatus = z.infer<typeof budgetStatusSchema>;
+
+export const budgetCategoryKeySchema = z.enum([
+  'ATTRACTIONS',
+  'FOOD',
+  'TRANSPORTATION',
+  'ACCOMMODATION',
+  'OTHERS',
+]);
+export type BudgetCategoryKey = z.infer<typeof budgetCategoryKeySchema>;
+
+export const budgetCategoryBreakdownSchema = z.object({
+  key: budgetCategoryKeySchema,
+  label: z.string().max(60),
+  minUserCurrencyMinor: z.number().int().min(0),
+  maxUserCurrencyMinor: z.number().int().min(0),
+  itemCount: z.number().int().min(0).default(0),
+  pricedItemCount: z.number().int().min(0).default(0),
+  missingPriceCount: z.number().int().min(0).default(0),
+  isSharedCost: z.boolean().default(false),
+  note: z.string().max(200).nullable().optional().default(null),
+});
+export type BudgetCategoryBreakdown = z.infer<typeof budgetCategoryBreakdownSchema>;
+
 export const budgetSummarySchema = z.object({
   userBudgetAmount: z.number().positive(),
   userBudgetCurrency: z.string().min(3).max(4),
   budgetType: budgetTypeSchema,
   groupSize: z.number().int().min(1),
+  adultsCount: z.number().int().min(0).optional().default(1),
+  childrenCount: z.number().int().min(0).optional().default(0),
   budgetInUSD: z.number().nonnegative(),
   destinationCurrency: z.string().min(3).max(4),
   estimatedTotalUsd: z.number().nonnegative(),
   estimatedTotalDestinationMinor: z.number().int().min(0),
   estimatedTotalUserCurrencyMinor: z.number().int().min(0),
+  estimatedMinUserCurrencyMinor: z.number().int().min(0).optional().default(0),
+  estimatedMaxUserCurrencyMinor: z.number().int().min(0).optional().default(0),
   remainingUserCurrencyMinor: z.number().int(),
+  remainingMinUserCurrencyMinor: z.number().int().optional().default(0),
+  remainingMaxUserCurrencyMinor: z.number().int().optional().default(0),
+  budgetStatus: budgetStatusSchema.optional().default('INCOMPLETE_ESTIMATE'),
+  budgetStatusReason: z.string().max(320).optional().default(''),
+  isPartialEstimate: z.boolean().optional().default(false),
+  missingPriceCount: z.number().int().min(0).optional().default(0),
+  missingPriceItems: z.array(z.string().max(120)).max(30).optional().default([]),
+  planningAssumptions: z.array(z.string().max(240)).max(8).optional().default([]),
+  optimizationApplied: z.boolean().optional().default(false),
+  optimizationNote: z.string().max(400).nullable().optional().default(null),
+  categoryBreakdown: z.array(budgetCategoryBreakdownSchema).max(6).optional().default([]),
+  transportSegments: z.array(transportSegmentSchema).max(180).optional().default([]),
   exchangeRateProvider: z.string(),
   exchangeRateFetchedAt: z.string(),
   usdToDestinationRate: z.number().positive(),
@@ -447,6 +560,14 @@ export const aiRouteCardSchema = z.object({
   dateFlexibilityNote: z.string().max(320).nullable().default(null),
   pacingNote: z.string().max(400).nullable().optional().default(null),
   highlights: z.array(z.string().trim().max(80)).max(6).default([]),
+  travelInterests: z.array(z.string().trim().max(40)).max(8).optional().default([]),
+  travelPreferencesSummary: z.array(z.string().trim().max(80)).max(16).optional().default([]),
+  confirmedExperiences: z.array(z.string().trim().max(60)).max(12).optional().default([]),
+  confirmedAvoidances: z.array(z.string().trim().max(60)).max(10).optional().default([]),
+  confirmedSpecialNeeds: z.array(z.string().trim().max(60)).max(10).optional().default([]),
+  confirmedSurprises: z.array(z.string().trim().max(60)).max(10).optional().default([]),
+  adultsCount: z.number().int().min(0).max(50).nullable().optional().default(null),
+  childrenCount: z.number().int().min(0).max(50).nullable().optional().default(null),
   pricingStatus: z.enum(['PENDING', 'COMPLETE']).optional().default('COMPLETE'),
   stops: z.array(aiRouteStopSchema).min(1).max(180),
 });
@@ -468,11 +589,17 @@ export const llmItineraryOutputSchema = z.object({
           category: z.string().trim().min(1).max(40).default('Landmark'),
           startTime: z.string().trim().min(3).max(20).default('09:30'),
           endTime: z.string().trim().min(3).max(20).default('11:00'),
+          durationMin: z.number().int().min(10).max(720).nullable().optional().default(null),
           note: z.string().trim().max(600).default(''),
           address: z.string().trim().max(160).default(''),
           lat: z.number().min(-90).max(90).default(0),
           lng: z.number().min(-180).max(180).default(0),
           estimatedCostUsd: z.number().min(0).max(50000).default(0),
+          estimatedCostMinUsd: z.number().min(0).max(50000).nullable().optional().default(null),
+          estimatedCostMaxUsd: z.number().min(0).max(50000).nullable().optional().default(null),
+          estimatedTransportCostUsd: z.number().min(0).max(5000).optional().default(0),
+          costScope: z.enum(['PER_PERSON', 'SHARED_GROUP']).optional().default('PER_PERSON'),
+          openingHoursNote: z.string().trim().max(180).nullable().optional().default(null),
           requiresAdvanceBooking: z.boolean().default(false),
         }),
       )

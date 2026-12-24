@@ -117,6 +117,14 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/trips/$(tripId));
     }
 
+    function tripExistsAfter(tripId) {
+      return existsAfter(/databases/$(database)/documents/trips/$(tripId));
+    }
+
+    function getTripAfter(tripId) {
+      return getAfter(/databases/$(database)/documents/trips/$(tripId)).data;
+    }
+
     function isTripMemberData(tripData) {
       return isAuthenticated() && request.auth.uid in tripData.memberIds;
     }
@@ -254,7 +262,9 @@ service cloud.firestore {
           'title', 'destination', 'travelDateMode', 'startDate', 'endDate',
           'tripDuration', 'preferredTravelPeriod', 'groupSize',
           'budgetType', 'budgetCurrency', 'userBudgetMinor',
-          'status', 'createdBy', 'createdWithAI', 'memberIds', 'members',
+          'status', 'createdBy', 'createdWithAI', 'aiSaveOperationId',
+          'travelPreferences', 'aiBudgetSummary',
+          'memberIds', 'members',
           'ledgerConfig', 'stopCount', 'totalSpentMinor', 'coverPhotoUrl', 'updatedAt'
         ])
         && hasRequiredFields([
@@ -289,6 +299,14 @@ service cloud.firestore {
         && (!('budgetType' in data) || data.budgetType == null || data.budgetType in ['PER_PERSON', 'TOTAL_GROUP'])
         && (!('budgetCurrency' in data) || data.budgetCurrency == null || data.budgetCurrency == '' || (data.budgetCurrency is string && data.budgetCurrency.size() >= 3 && data.budgetCurrency.size() <= 4))
         && (!('userBudgetMinor' in data) || data.userBudgetMinor == null || (data.userBudgetMinor is number && data.userBudgetMinor >= 0))
+        && (!('aiSaveOperationId' in data) || data.aiSaveOperationId == null || (data.aiSaveOperationId is string && data.aiSaveOperationId.size() <= 128))
+        && (!('travelPreferences' in data) || data.travelPreferences == null || (
+          data.travelPreferences is map
+          && data.travelPreferences.keys().hasOnly([
+            'interests', 'experiences', 'avoidances', 'specialNeeds', 'surprises'
+          ])
+        ))
+        && (!('aiBudgetSummary' in data) || data.aiBudgetSummary == null || data.aiBudgetSummary is map)
         && (!('coverPhotoUrl' in data) || data.coverPhotoUrl == null || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 1500))
         && data.status in ['active', 'upcoming', 'completed', 'trashed']
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
@@ -360,7 +378,25 @@ service cloud.firestore {
           && data.pricing.type in ['FREE', 'FIXED', 'FROM', 'RANGE', 'OPTIONAL', 'UNKNOWN']
           && data.pricing.verificationStatus in ['VERIFIED', 'DATE_DEPENDENT_ESTIMATE', 'UNAVAILABLE', 'TEMPORARILY_UNAVAILABLE']
         ))
-        && (!('transitToNext' in data) || data.transitToNext == null || (data.transitToNext is map && data.transitToNext.keys().hasOnly(['mode', 'distanceM', 'durationMin'])))
+        && (!('transitToNext' in data) || data.transitToNext == null || (
+          data.transitToNext is map
+          && data.transitToNext.keys().hasOnly([
+            'mode', 'modeLabel', 'distanceM', 'durationMin',
+            'reason', 'pricingStatus', 'estimatedCostMinUserMinor',
+            'estimatedCostMaxUserMinor', 'costScope', 'sourceMethod', 'sourceUrl'
+          ])
+          && data.transitToNext.mode in ['walk', 'drive', 'transit']
+          && data.transitToNext.distanceM is number && data.transitToNext.distanceM >= 0
+          && data.transitToNext.durationMin is number && data.transitToNext.durationMin >= 0
+          && (!('modeLabel' in data.transitToNext) || data.transitToNext.modeLabel == null || (data.transitToNext.modeLabel is string && data.transitToNext.modeLabel.size() <= 60))
+          && (!('reason' in data.transitToNext) || data.transitToNext.reason == null || (data.transitToNext.reason is string && data.transitToNext.reason.size() <= 300))
+          && (!('pricingStatus' in data.transitToNext) || data.transitToNext.pricingStatus == null || data.transitToNext.pricingStatus in ['FREE', 'VERIFIED', 'ESTIMATED', 'UNAVAILABLE'])
+          && (!('estimatedCostMinUserMinor' in data.transitToNext) || data.transitToNext.estimatedCostMinUserMinor == null || (data.transitToNext.estimatedCostMinUserMinor is number && data.transitToNext.estimatedCostMinUserMinor >= 0))
+          && (!('estimatedCostMaxUserMinor' in data.transitToNext) || data.transitToNext.estimatedCostMaxUserMinor == null || (data.transitToNext.estimatedCostMaxUserMinor is number && data.transitToNext.estimatedCostMaxUserMinor >= 0))
+          && (!('costScope' in data.transitToNext) || data.transitToNext.costScope == null || data.transitToNext.costScope in ['FREE', 'PER_PERSON', 'PER_VEHICLE'])
+          && (!('sourceMethod' in data.transitToNext) || data.transitToNext.sourceMethod == null || (data.transitToNext.sourceMethod is string && data.transitToNext.sourceMethod.size() <= 200))
+          && (!('sourceUrl' in data.transitToNext) || data.transitToNext.sourceUrl == null || (data.transitToNext.sourceUrl is string && data.transitToNext.sourceUrl.size() <= 1500))
+        ))
         && data.updatedBy is string && data.updatedBy.size() <= 128;
     }
 
@@ -473,10 +509,15 @@ service cloud.firestore {
 
     // Trips and collaborative subcollections
     match /trips/{tripId} {
-      allow read: if isTripMemberData(resource.data);
+      // `allow get` permits authenticated idempotency existence checks on non-existent doc IDs
+      // (`resource == null`) while strictly enforcing membership on every existing trip.
+      allow get: if isAuthenticated() && (resource == null || isTripMemberData(resource.data));
+      allow list: if isTripMemberData(resource.data);
       allow create: if isAuthenticated()
         && request.resource.data.createdBy == request.auth.uid
         && request.auth.uid in request.resource.data.memberIds
+        && (request.auth.uid in request.resource.data.members)
+        && request.resource.data.members[request.auth.uid].role == 'owner'
         && isValidTrip(request.resource.data);
       allow update: if (
           isSelfMemberProfileSyncOnly()
@@ -512,7 +553,14 @@ service cloud.firestore {
 
       match /stops/{stopId} {
         allow read: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
-        allow create, update: if tripExists(tripId)
+        // Supports both normal edits on an existing trip (Owner/Editor) AND
+        // single atomic WriteBatch creation of Trip + Stops together (Owner only via getAfter).
+        allow create: if (
+            (tripExists(tripId) && isTripEditorOrOwnerData(getTrip(tripId)))
+            || (!tripExists(tripId) && tripExistsAfter(tripId) && isTripOwnerData(getTripAfter(tripId)))
+          )
+          && isValidStop(request.resource.data);
+        allow update: if tripExists(tripId)
           && isTripEditorOrOwnerData(getTrip(tripId))
           && isValidStop(request.resource.data);
         allow delete: if tripExists(tripId) && isTripEditorOrOwnerData(getTrip(tripId));
@@ -570,7 +618,11 @@ service cloud.firestore {
 
       match /versions/{versionId} {
         allow read: if tripExists(tripId) && isTripMemberData(getTrip(tripId));
-        allow create, update, delete: if tripExists(tripId) && isTripEditorOrOwnerData(getTrip(tripId));
+        allow create: if (
+          (tripExists(tripId) && isTripEditorOrOwnerData(getTrip(tripId)))
+          || (!tripExists(tripId) && tripExistsAfter(tripId) && isTripOwnerData(getTripAfter(tripId)))
+        );
+        allow update, delete: if tripExists(tripId) && isTripEditorOrOwnerData(getTrip(tripId));
       }
     }
 

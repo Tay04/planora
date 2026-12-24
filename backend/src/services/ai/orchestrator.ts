@@ -12,7 +12,12 @@ import {
   type GeoapifyService,
   type PlaceSearchResult,
 } from '../geo/geoapify.js';
+import { planItineraryTransport } from '../geo/transport-planner.js';
 import type { OpenMeteoService } from '../geo/openMeteo.js';
+import {
+  calculateItineraryBudget,
+  computeStopDurationMin,
+} from '../pricing/budget-calculator.js';
 import type { PriceResearchService } from '../pricing/price-research.js';
 import {
   createUnavailablePricing,
@@ -126,10 +131,10 @@ Strict Rules:
  * Shared system prompt used identically by BOTH Gemini 2.5 Flash and Groq Llama 3.3 70B
  * so provider failover produces the exact same JSON schema, date-mode rules, and USD cost basis.
  */
-const ITINERARY_SYSTEM_PROMPT = `You are Planora, a precise English-only travel planning specialist.
+const ITINERARY_SYSTEM_PROMPT = `You are Planora, a precise, budget-aware English-only travel planning specialist.
 All required travel inputs have already been validated by the backend. Your job is to return ONLY valid JSON (no markdown fences, no commentary) matching:
 {
-  "reply": "Clear, helpful 2-4 sentence English summary referencing the user's preferences.",
+  "reply": "Clear, helpful 2-4 sentence English summary referencing the user's destination, budget awareness, interests, and pacing preferences.",
   "suggestions": ["Up to 3 short, specific, actionable follow-up actions (e.g., 'Adjust daily pacing', 'Add more local dining options', 'Modify budget or interests')"],
   "routeCard": {
     "title": "Destination city name only (or country name if whole country; never add themes, days, Trip, Journey, or Exploration)",
@@ -139,14 +144,20 @@ All required travel inputs have already been validated by the backend. Your job 
       {
         "dayIndex": 1,
         "title": "Real Place Name",
-        "category": "Culture|Food|Adventure|Nightlife|Relaxation|Landmark",
+        "category": "Culture|Food|Adventure|Nightlife|Relaxation|Landmark|Transport|Stay",
         "startTime": "09:30",
         "endTime": "11:00",
-        "note": "Practical 1-2 sentence tip.",
+        "durationMin": 90,
+        "note": "Practical 1-2 sentence description highlighting why this matches the user's interests/budget.",
         "address": "Street or neighborhood address",
         "lat": 35.7148,
         "lng": 139.7967,
-        "estimatedCostUsd": 20,
+        "estimatedCostUsd": 15,
+        "estimatedCostMinUsd": 12,
+        "estimatedCostMaxUsd": 18,
+        "estimatedTransportCostUsd": 0,
+        "costScope": "PER_PERSON",
+        "openingHoursNote": "Open daily 09:00-17:00; confirm holiday hours before visiting",
         "requiresAdvanceBooking": false
       }
     ]
@@ -155,12 +166,29 @@ All required travel inputs have already been validated by the backend. Your job 
 Strict Rules:
 1. English only. Zero emojis.
 2. Cover EVERY day from dayIndex 1 through the requested tripDuration.
-3. Plan AT LEAST 5 real, well-known, geographically clustered stops per day (for example: morning attraction, local lunch spot, afternoon landmark/experience, afternoon neighborhood/cafe/market, evening dinner or scenic walk) with realistic opening hours and transit intervals.
-4. NEVER fabricate fake places, duplicate stops, or insert obscure/irrelevant venues just to hit a count. If real-world travel conditions (such as remote transit or user pacing avoidances) make 5 stops unreasonable on a day, explain clearly in "pacingNote" instead of inventing places.
-5. Strictly respect ALL user preferences (companions, interests, surprises, avoidances such as avoiding Early 6 AM Starts or Heavy Walking, and specialNeeds such as Halal-Friendly, Vegetarian/Vegan, or Wheelchair Accessible).
-6. All stop costs ("estimatedCostUsd") MUST be realistic per-person estimates in USD (do NOT invent exchange rates and do NOT fabricate unrealistically cheap $0-$1 prices just to fit a budget).
-7. If travelDateMode is FLEXIBLE_DURATION: NEVER invent specific calendar dates or weather forecasts. Mark advance-reservation attractions with "requiresAdvanceBooking": true.
-8. If travelDateMode is SPECIFIC_DATES: respect weekday opening hours and seasonal availability for the provided date range.`;
+3. BUDGET-AWARE CURATION: Synthesize destination, duration, number of travellers (adults & children), total budget, interests, preferences, iconic attractions, authentic local cuisine, admission fees, and intra-city transport needs. Select representative, well-loved attractions and authentic local dining that fit the budget WITHOUT sacrificing the user's core interests and WITHOUT ignoring the budget. Prefer free/reasonably priced iconic sights and authentic local eateries over generic expensive tourist traps when budget is modest.
+4. GEOGRAPHIC CLUSTERING & DAILY PACING: Group nearby attractions within the same neighborhood/district on each day to minimize transit time and unnecessary walking. Respect opening hours, typical closed days, realistic meal windows, and travel intervals. Plan 4 to 5 realistic stops per day (3 to 4 stops with rest buffers if the user avoids "Overcrowded Schedules" or "Heavy Walking"—explain clearly in "pacingNote"). NEVER overload a day.
+5. ZERO DUPLICATES & ZERO FABRICATION: NEVER repeat the same attraction or restaurant on any day. NEVER invent fake places, fake official websites, or unrealistically cheap $0-$1 prices just to appear under budget. Only set estimatedCostUsd to 0 for genuinely free-entry landmarks/parks/temples.
+6. STRICT PREFERENCE & AVOIDANCE ALIGNMENT:
+   - AVOIDANCES mean things the user strictly DOES NOT WANT (never treat an avoidance as a desired activity!):
+     * Avoid "Early 6 AM Starts" -> schedule EVERY day's first stop at 09:00 or later (never 06:00–08:45).
+     * Avoid "Overcrowded Schedules" -> keep 3–4 spacious stops per day with relaxed 90–120 min windows and breathing room.
+     * Avoid "Long Queue Traps" -> choose off-peak timings, mark "requiresAdvanceBooking": true where reservations help, or pick authentic lower-queue alternatives.
+     * Avoid "Heavy Walking (>15k steps)" -> cluster stops tightly within compact districts and avoid long uphill/sprawling walking chains.
+     * Avoid "Overpriced Tourist Traps" -> focus on authentic, fair-value local spots.
+   - DIETARY & ACCESSIBILITY:
+     * "Halal-Friendly" -> prioritize certified Halal / Muslim-friendly eateries (never equate pork-free with halal-certified; note verification in "note").
+     * "Vegetarian / Vegan" -> include authentic plant-based / vegetarian dining options.
+     * "No Pork / No Lard" -> avoid pork/lard-based dishes and broths.
+     * "Nut / Shellfish Allergy" -> include an explicit caveat in food stop notes to confirm allergens with staff.
+     * "Wheelchair Accessible" / "Stroller Friendly" -> choose step-free, accessible venues and note elevator/ramp considerations.
+7. HONEST COST ESTIMATES:
+   - "estimatedCostUsd" (and optional "estimatedCostMinUsd"/"estimatedCostMaxUsd" for ranges) MUST be realistic USD estimates.
+   - Set "costScope" to "SHARED_GROUP" ONLY for shared room/hotel/private vehicle costs; use "PER_PERSON" for admission tickets and meals.
+   - Always set "estimatedTransportCostUsd" to 0 (Planora computes intra-city routes, modes, and verified transport costs deterministically using Geoapify Routing).
+8. DATE & UNCERTAINTY RULES:
+   - If travelDateMode is FLEXIBLE_DURATION: NEVER invent specific calendar dates or weather forecasts. Use Day 1, Day 2, etc. Mark advance-reservation spots with "requiresAdvanceBooking": true and note opening-hour/seasonal uncertainty in "openingHoursNote".
+   - If travelDateMode is SPECIFIC_DATES: respect weekday opening hours and seasonal availability for the provided date range.`;
 
 const FOLLOW_UP_SYSTEM_PROMPT = `You are Planora, a context-aware English-only travel planning assistant.
 The user ALREADY has a generated itinerary and is asking a follow-up question, clicking a suggested action, or requesting a specific modification (such as arranging transport, adjusting daily pacing, swapping stops, or adding dining/tips).
@@ -879,6 +907,7 @@ export class AiOrchestrator {
         const effectiveTaste = _mergeTripAndProfileTaste(
           state.tripPreferences,
           ctx.travelTaste,
+          state.tripPreferencesConfirmed,
         );
         const hasChildren = Boolean(
           effectiveTaste?.companions.some((c) => /family|kid|child/i.test(c)) ||
@@ -905,12 +934,31 @@ export class AiOrchestrator {
           return found ? { ...s, pricing: found } : s;
         });
         const anyMissing = updatedStops.some((s) => s.pricing == null);
+        const nextPricingStatus: 'PENDING' | 'COMPLETE' =
+          anyMissing && this.priceResearchService.isSearchEnabled
+            ? 'PENDING'
+            : 'COMPLETE';
+        const refreshedBudget = await calculateItineraryBudget({
+          stops: updatedStops,
+          transportSegments: cachedCard.budgetSummary?.transportSegments,
+          userBudgetAmount: state.budgetAmount!,
+          budgetType,
+          groupSize,
+          adultsCount: state.adultsCount,
+          childrenCount: state.childrenCount,
+          budgetIncludesAccommodation: state.budgetIncludesAccommodation,
+          budgetIncludesFlights: state.budgetIncludesFlights,
+          pricingStatus: nextPricingStatus,
+          snapshot,
+          fxService: this.fxService,
+          optimizationApplied: cachedCard.budgetSummary?.optimizationApplied,
+          optimizationNote: cachedCard.budgetSummary?.optimizationNote ?? null,
+        });
         hydratedCachedCard = {
           ...cachedCard,
-          pricingStatus:
-            anyMissing && this.priceResearchService.isSearchEnabled
-              ? 'PENDING'
-              : 'COMPLETE',
+          totalEstimatedBudgetMinor: refreshedBudget.estimatedTotalDestinationMinor,
+          budgetSummary: refreshedBudget,
+          pricingStatus: nextPricingStatus,
           stops: updatedStops,
         };
       }
@@ -987,7 +1035,7 @@ export class AiOrchestrator {
     // (Live DeepSeek Search/Fetch pricing is decoupled and streams asynchronously!)
     // -------------------------------------------------------------------------
     ctx.emit('VALIDATING_ITINERARY', 'Finalizing your route and schedule...');
-    const { routeCard: verifiedCard, priceCacheHits } =
+    let { routeCard: verifiedCard, priceCacheHits } =
       await this._buildVerifiedRouteCard({
         state,
         llmOutput,
@@ -1002,6 +1050,104 @@ export class AiOrchestrator {
         signal: ctx.signal,
       });
     checkCancelled();
+
+    // Automatic over-budget optimization pass: if initial itinerary exceeds the user's
+    // budget, attempt one fast budget-conscious optimization preserving interests & pacing.
+    const initialBudget = verifiedCard.budgetSummary;
+    const userBudgetMinor = Math.round(state.budgetAmount! * 100);
+    const shouldOptimizeBudget =
+      initialBudget !== undefined &&
+      userBudgetMinor > 0 &&
+      (initialBudget.budgetStatus === 'OVER_BUDGET' ||
+        (initialBudget.budgetStatus === 'MAY_EXCEED_BUDGET' &&
+          initialBudget.estimatedMaxUserCurrencyMinor >
+            Math.round(userBudgetMinor * 1.15)));
+
+    let finalReplyText = llmOutput.reply;
+    if (shouldOptimizeBudget) {
+      ctx.emit(
+        'GENERATING_ITINERARY',
+        'Optimizing activities and dining to better fit your budget...',
+      );
+      try {
+        const optPrompt = [
+          llmPrompt,
+          '',
+          `BUDGET OPTIMIZATION REQUIRED:`,
+          `The first draft's estimated expenditure (${initialBudget.userBudgetCurrency} ${(initialBudget.estimatedMinUserCurrencyMinor / 100).toFixed(0)}–${(initialBudget.estimatedMaxUserCurrencyMinor / 100).toFixed(0)}) exceeds the user's stated budget of ${initialBudget.userBudgetCurrency} ${state.budgetAmount!.toLocaleString('en-US')} (${budgetType}).`,
+          `Please revise the itinerary to better fit the budget while preserving the user's interests (${state.travelInterests.join(', ')}) and walking/pacing preferences:`,
+          `- Swap expensive restaurants for authentic, budget-friendly local eateries.`,
+          `- Replace pricey attractions with iconic free or lower-cost cultural/scenic alternatives.`,
+          `- Cluster stops tightly by neighborhood to reduce transit costs.`,
+          `- NEVER fabricate fake $0 prices or hide real costs. If the budget is too small to realistically cover ${days} days even with low-cost picks, state that honestly in "reply" and "pacingNote".`,
+        ].join('\n');
+
+        const optGenerated = await this._runProvidersWithFallback(
+          optPrompt,
+          ctx.signal,
+        );
+        checkCancelled();
+
+        const optBuilt = await this._buildVerifiedRouteCard({
+          state,
+          llmOutput: optGenerated.output,
+          nearbyPlaces,
+          snapshot,
+          weatherNotice,
+          dateFlexibilityNote,
+          totalBudgetUsd,
+          totalBudgetInBase,
+          travelTaste: ctx.travelTaste,
+          emit: ctx.emit,
+          signal: ctx.signal,
+          optimizationApplied: true,
+          optimizationNote: null,
+        });
+        checkCancelled();
+
+        const optBudget = optBuilt.routeCard.budgetSummary;
+        const improved =
+          optBudget !== undefined &&
+          optBudget.estimatedMaxUserCurrencyMinor <
+            initialBudget.estimatedMaxUserCurrencyMinor;
+
+        if (improved && optBudget) {
+          const stillOver = optBudget.budgetStatus === 'OVER_BUDGET';
+          const optNote = stillOver
+            ? `Planora optimized dining, free iconic sights, and neighborhood clustering to reduce costs, but ${initialBudget.userBudgetCurrency} ${state.budgetAmount!.toLocaleString('en-US')} remains below the realistic minimum for ${days} days without omitting meals or transit.`
+            : 'Planora automatically adjusted dining, free/lower-cost sights, and geographic clustering to fit your budget while keeping your core interests.';
+          verifiedCard = {
+            ...optBuilt.routeCard,
+            budgetSummary: {
+              ...optBudget,
+              optimizationApplied: true,
+              optimizationNote: optNote,
+            },
+          };
+          priceCacheHits += optBuilt.priceCacheHits;
+          finalReplyText = optGenerated.output.reply;
+        } else {
+          verifiedCard = {
+            ...verifiedCard,
+            budgetSummary: {
+              ...initialBudget,
+              optimizationApplied: true,
+              optimizationNote: `Even with budget-friendly options, realistic costs for ${days} ${days === 1 ? 'day' : 'days'} in ${destination} exceed ${initialBudget.userBudgetCurrency} ${state.budgetAmount!.toLocaleString('en-US')}. Consider increasing your budget, trimming paid stops, or shortening trip duration.`,
+            },
+          };
+        }
+      } catch (optErr) {
+        if (optErr instanceof RequestCancelledError) throw optErr;
+        verifiedCard = {
+          ...verifiedCard,
+          budgetSummary: {
+            ...initialBudget,
+            optimizationApplied: false,
+            optimizationNote: `Estimated costs exceed your ${initialBudget.userBudgetCurrency} ${state.budgetAmount!.toLocaleString('en-US')} budget. Consider swapping paid attractions for free landmarks or adjusting your budget.`,
+          },
+        };
+      }
+    }
 
     this.cache.set(cacheKey, verifiedCard);
 
@@ -1030,7 +1176,7 @@ export class AiOrchestrator {
     const prefix = ctx.inferredCurrencyNotice ? `${ctx.inferredCurrencyNotice} ` : '';
     return {
       data: {
-        reply: `${prefix}${llmOutput.reply}`,
+        reply: `${prefix}${finalReplyText}`,
         suggestions: llmOutput.suggestions,
         planningState: state,
         uiAction: 'NONE',
@@ -1073,6 +1219,7 @@ export class AiOrchestrator {
     const effectiveTaste = _mergeTripAndProfileTaste(
       state.tripPreferences,
       ctx.travelTaste,
+      state.tripPreferencesConfirmed,
     );
 
     const itinerarySummary = ctx.currentRouteCard
@@ -1098,10 +1245,11 @@ export class AiOrchestrator {
         : `Trip Duration: ${state.tripDuration} days (Flexible)`,
       `Group Size: ${state.groupSize ?? 1} traveller(s)`,
       `Budget: ${state.budgetCurrency ?? ''} ${state.budgetAmount ?? ''} (${state.budgetType ?? 'PER_PERSON'})`,
-      `Confirmed Travel Interests: ${state.travelInterests.join(', ')}`,
-      effectiveTaste
-        ? `All User Travel Preferences: ${JSON.stringify(effectiveTaste)}`
-        : null,
+      ..._formatStructuredPreferencesForPrompt(
+        state.travelInterests,
+        effectiveTaste,
+        state.additionalPreferences,
+      ),
       itinerarySummary,
       recentHistory ? `Recent Conversation:\n${recentHistory}` : null,
       `User Follow-Up Request: ${ctx.userPrompt}`,
@@ -1364,7 +1512,11 @@ export class AiOrchestrator {
     checkCancelled();
 
     const effectiveTaste = isPersonalized
-      ? _mergeTripAndProfileTaste(state.tripPreferences, ctx.travelTaste)
+      ? _mergeTripAndProfileTaste(
+          state.tripPreferences,
+          ctx.travelTaste,
+          state.tripPreferencesConfirmed,
+        )
       : undefined;
     const excluded =
       ctx.intent.mode === 'SHOW_MORE' ? (state.recommendedDestinations ?? []) : [];
@@ -2370,6 +2522,8 @@ export class AiOrchestrator {
     travelTaste?: TravelTasteInput;
     emit?: (status: AiProgressEvent['status'], message: string) => void;
     signal?: AbortSignal;
+    optimizationApplied?: boolean;
+    optimizationNote?: string | null;
   }): Promise<{ routeCard: AiRouteCard; priceCacheHits: number }> {
     const { state, llmOutput, snapshot } = params;
     const nearbyPlaces = params.nearbyPlaces ?? [];
@@ -2397,10 +2551,19 @@ export class AiOrchestrator {
       return true;
     };
 
+    // Deduplicate stops across all days (never repeat the same attraction/restaurant)
+    const seenStopTitles = new Set<string>();
+    const uniqueRawStops = llmOutput.routeCard.stops.filter((rawStop) => {
+      const norm = rawStop.title.trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!norm || seenStopTitles.has(norm)) return false;
+      seenStopTitles.add(norm);
+      return true;
+    });
+
     // Clamp dayIndex into 1..days and ground coordinates via Geoapify (preferring
     // verified Geoapify pins over raw LLM coordinates to prevent wrong-location navigation).
     const groundedStops: AiRouteStop[] = await Promise.all(
-      llmOutput.routeCard.stops.map(async (rawStop) => {
+      uniqueRawStops.map(async (rawStop) => {
         const clampedDay = Math.min(Math.max(rawStop.dayIndex, 1), days);
         let lat = isValidStopCoord(rawStop.lat, rawStop.lng) ? rawStop.lat : 0;
         let lng = isValidStopCoord(rawStop.lat, rawStop.lng) ? rawStop.lng : 0;
@@ -2455,17 +2618,29 @@ export class AiOrchestrator {
           country,
         );
 
+        const durationMin = computeStopDurationMin(
+          rawStop.startTime,
+          rawStop.endTime,
+          rawStop.durationMin ?? null,
+        );
+
         return {
           dayIndex: clampedDay,
           title: rawStop.title,
           category: rawStop.category,
           startTime: rawStop.startTime,
           endTime: rawStop.endTime,
+          durationMin,
           note: rawStop.note,
           address,
           lat,
           lng,
           estimatedCostUsd: rawStop.estimatedCostUsd,
+          estimatedCostMinUsd: rawStop.estimatedCostMinUsd ?? null,
+          estimatedCostMaxUsd: rawStop.estimatedCostMaxUsd ?? null,
+          estimatedTransportCostUsd: rawStop.estimatedTransportCostUsd ?? 0,
+          costScope: rawStop.costScope ?? 'PER_PERSON',
+          openingHoursNote: rawStop.openingHoursNote ?? null,
           estimatedCostMinor: stopDestMinor,
           requiresAdvanceBooking: Boolean(rawStop.requiresAdvanceBooking),
           imageUrl,
@@ -2474,16 +2649,18 @@ export class AiOrchestrator {
       }),
     );
 
-    // Instant cache-only pricing hydration + parallel per-day walking transit legs
+    const effectiveTaste = _mergeTripAndProfileTaste(
+      state.tripPreferences,
+      params.travelTaste,
+      state.tripPreferencesConfirmed,
+    );
+
+    // Instant cache-only pricing hydration + route-based multi-mode transport planning IN PARALLEL
     // (Uncached stops stay `pricing: null` with `pricingStatus: 'PENDING'` so live
     // DeepSeek Search/Fetch never blocks returning the itinerary!)
     let priceCacheHits = 0;
     const cacheHydratePromise = (async () => {
       if (!this.priceResearchService) return;
-      const effectiveTaste = _mergeTripAndProfileTaste(
-        state.tripPreferences,
-        params.travelTaste,
-      );
       const hasChildren = Boolean(
         effectiveTaste?.companions.some((c) => /family|kid|child/i.test(c)) ||
           state.additionalPreferences.some((p) => /family|kid|child/i.test(p)),
@@ -2518,88 +2695,95 @@ export class AiOrchestrator {
       }
     })();
 
-    // Attach real walking transit legs per day IN PARALLEL
-    const byDay = new Map<number, number[]>();
-    groundedStops.forEach((s, idx) => {
-      const list = byDay.get(s.dayIndex) ?? [];
-      list.push(idx);
-      byDay.set(s.dayIndex, list);
+    const dailyBudgetPerPersonUsd =
+      params.totalBudgetUsd > 0
+        ? params.totalBudgetUsd / Math.max(1, groupSize) / Math.max(1, days)
+        : null;
+
+    const transportPlanPromise = planItineraryTransport({
+      stops: groundedStops,
+      geoapify: this.geoapify,
+      effectiveTaste,
+      additionalPreferences: state.additionalPreferences,
+      weatherNotice: params.weatherNotice,
+      groupSize,
+      dailyBudgetPerPersonUsd,
     });
 
-    const routingPromise = Promise.all(
-      Array.from(byDay.values()).map(async (indices) => {
-        if (indices.length < 2) return;
-        const valid = indices
-          .map((i) => groundedStops[i]!)
-          .filter((s) => s.lat !== 0 || s.lng !== 0);
-        if (valid.length !== indices.length) return;
+    const [, transportPlan] = await Promise.all([
+      cacheHydratePromise,
+      transportPlanPromise,
+    ]);
 
-        const route = await this.geoapify.getRouteDirections(
-          valid.map((s) => ({ lat: s.lat, lng: s.lng, title: s.title })),
-          'walk',
-        );
-        route.data.legs.forEach((leg, legIdx) => {
-          const idx = indices[legIdx];
-          if (idx !== undefined && groundedStops[idx]) {
-            groundedStops[idx] = {
-              ...groundedStops[idx]!,
-              transitToNext: {
-                mode: leg.mode,
-                distanceM: leg.distanceM,
-                durationMin: leg.durationMin,
-              },
-            };
-          }
-        });
-      }),
-    );
+    // Merge hydrated pricing from groundedStops onto transportPlan.stops
+    const finalStops: AiRouteStop[] = transportPlan.stops.map((s, idx) => ({
+      ...s,
+      pricing: groundedStops[idx]?.pricing ?? s.pricing ?? null,
+    }));
 
-    await Promise.all([cacheHydratePromise, routingPromise]);
-
-    const anyUnpriced = groundedStops.some((s) => s.pricing == null);
+    const anyUnpriced = finalStops.some((s) => s.pricing == null);
     const pricingStatus: 'PENDING' | 'COMPLETE' =
       anyUnpriced && Boolean(this.priceResearchService?.isSearchEnabled)
         ? 'PENDING'
         : 'COMPLETE';
 
-    // Deterministic USD -> Destination & User Currency budget summary using the exact same snapshot
-    const perPersonEstimatedUsd = groundedStops.reduce(
-      (sum, stop) => sum + Math.max(0, stop.estimatedCostUsd),
-      0,
-    );
-    const totalEstimatedUsd =
-      budgetType === 'TOTAL_GROUP'
-        ? perPersonEstimatedUsd * groupSize
-        : perPersonEstimatedUsd;
+    const inferredChildren =
+      state.childrenCount !== null && state.childrenCount !== undefined
+        ? state.childrenCount
+        : 0;
+    const inferredAdults =
+      state.adultsCount !== null && state.adultsCount !== undefined
+        ? state.adultsCount
+        : Math.max(1, groupSize - inferredChildren);
 
-    const estimatedTotalDestMinor = this.fxService.convertUsdToDestinationMinor(
-      totalEstimatedUsd,
-      snapshot,
-    );
-    const estimatedTotalUserMinor = this.fxService.convertUsdToBaseMinor(
-      totalEstimatedUsd,
-      snapshot,
-    );
-    const userBudgetMinor = Math.round(state.budgetAmount! * 100);
-    const remainingUserMinor = userBudgetMinor - estimatedTotalUserMinor;
-
-    const budgetSummary: BudgetSummary = {
+    // Deterministic, category-aware, min-max budget calculation using verified pricing,
+    // real route-based transport segments, and live FX
+    const budgetSummary: BudgetSummary = await calculateItineraryBudget({
+      stops: finalStops,
+      transportSegments: transportPlan.segments,
       userBudgetAmount: state.budgetAmount!,
-      userBudgetCurrency: snapshot.baseCurrency,
       budgetType,
       groupSize,
-      budgetInUSD: params.totalBudgetUsd,
-      destinationCurrency: snapshot.destinationCurrency,
-      estimatedTotalUsd: Math.round(totalEstimatedUsd * 100) / 100,
-      estimatedTotalDestinationMinor: estimatedTotalDestMinor,
-      estimatedTotalUserCurrencyMinor: estimatedTotalUserMinor,
-      remainingUserCurrencyMinor: remainingUserMinor,
-      exchangeRateProvider: snapshot.provider,
-      exchangeRateFetchedAt: snapshot.fetchedAt,
-      usdToDestinationRate: snapshot.usdToDestinationRate,
-      baseToUsdRate: snapshot.baseToUsdRate,
-      isEstimate: true,
-    };
+      adultsCount: inferredAdults,
+      childrenCount: inferredChildren,
+      budgetIncludesAccommodation: state.budgetIncludesAccommodation,
+      budgetIncludesFlights: state.budgetIncludesFlights,
+      pricingStatus,
+      snapshot,
+      fxService: this.fxService,
+      optimizationApplied: params.optimizationApplied,
+      optimizationNote: params.optimizationNote ?? null,
+    });
+
+    const confirmedExperiences = Array.from(
+      new Set(
+        (effectiveTaste?.interests ?? []).filter(
+          (item) =>
+            !state.travelInterests.some(
+              (cat) => cat.toLowerCase() === item.toLowerCase(),
+            ),
+        ),
+      ),
+    ).slice(0, 12);
+    const confirmedAvoidances = Array.from(
+      new Set(effectiveTaste?.avoidances ?? []),
+    ).slice(0, 10);
+    const confirmedSpecialNeeds = Array.from(
+      new Set(effectiveTaste?.specialNeeds ?? []),
+    ).slice(0, 10);
+    const confirmedSurprises = Array.from(
+      new Set(effectiveTaste?.surprises ?? []),
+    ).slice(0, 10);
+
+    const preferencesSummary = Array.from(
+      new Set([
+        ...confirmedExperiences,
+        ...confirmedSurprises,
+        ...confirmedAvoidances.map((a) => `Avoid: ${a}`),
+        ...confirmedSpecialNeeds,
+        ...state.additionalPreferences,
+      ]),
+    ).slice(0, 16);
 
     const isFlexible = state.travelDateMode === 'FLEXIBLE_DURATION';
     const simpleTitle =
@@ -2618,14 +2802,22 @@ export class AiOrchestrator {
         preferredTravelPeriod: state.preferredTravelPeriod,
         days,
         currency: snapshot.destinationCurrency,
-        totalEstimatedBudgetMinor: estimatedTotalDestMinor,
+        totalEstimatedBudgetMinor: budgetSummary.estimatedTotalDestinationMinor,
         budgetSummary,
         weatherNotice: params.weatherNotice,
         dateFlexibilityNote: params.dateFlexibilityNote,
         pacingNote: llmOutput.routeCard.pacingNote ?? null,
         highlights: llmOutput.routeCard.highlights,
+        travelInterests: [...state.travelInterests],
+        travelPreferencesSummary: preferencesSummary,
+        confirmedExperiences,
+        confirmedAvoidances,
+        confirmedSpecialNeeds,
+        confirmedSurprises,
+        adultsCount: inferredAdults,
+        childrenCount: inferredChildren,
         pricingStatus,
-        stops: groundedStops,
+        stops: finalStops,
       },
       priceCacheHits,
     };
@@ -2644,23 +2836,33 @@ export class AiOrchestrator {
     const effectiveTaste = _mergeTripAndProfileTaste(
       s.tripPreferences,
       input.travelTaste,
+      s.tripPreferencesConfirmed,
     );
+    const travellerComposition =
+      s.childrenCount && s.childrenCount > 0
+        ? `${s.groupSize} travellers (${s.adultsCount ?? Math.max(1, (s.groupSize ?? 1) - s.childrenCount)} adults, ${s.childrenCount} children)`
+        : `${s.groupSize} traveller(s)`;
+
+    const preferenceBlocks = _formatStructuredPreferencesForPrompt(
+      s.travelInterests,
+      effectiveTaste,
+      s.additionalPreferences,
+    );
+
     const lines = [
       `Destination: ${s.destination} (${s.countryCode ?? 'N/A'})`,
       `Travel Date Mode: ${s.travelDateMode}`,
       s.travelDateMode === 'SPECIFIC_DATES'
         ? `Dates: ${s.startDate} to ${s.endDate} (${s.tripDuration} days inclusive)`
         : `Trip Duration: ${s.tripDuration} days (Flexible — NO specific calendar dates${s.preferredTravelPeriod ? `; preferred period: ${s.preferredTravelPeriod}` : ''})`,
-      `Group Size: ${s.groupSize} traveller(s)`,
-      `Normalized Budget (USD): US$${input.perPersonBudgetUsd.toFixed(2)} per person (Total group: US$${input.totalBudgetUsd.toFixed(2)})`,
-      `Travel Interests (fixed categories): ${s.travelInterests.join(', ')}`,
-      s.additionalPreferences.length > 0
-        ? `Additional Preferences: ${s.additionalPreferences.join(', ')}`
-        : null,
+      `Travellers: ${travellerComposition}`,
+      `User Budget: ${s.budgetCurrency ?? 'USD'} ${s.budgetAmount?.toLocaleString('en-US') ?? 'N/A'} (${s.budgetType ?? 'PER_PERSON'})`,
+      `Normalized Budget (USD): US$${input.perPersonBudgetUsd.toFixed(2)} per person (Total group: US$${input.totalBudgetUsd.toFixed(2)}; ~US$${(input.perPersonBudgetUsd / Math.max(1, s.tripDuration ?? 1)).toFixed(2)}/person/day)`,
+      s.budgetIncludesAccommodation !== null && s.budgetIncludesAccommodation !== undefined
+        ? `Budget Scope (Accommodation): ${s.budgetIncludesAccommodation ? 'Includes accommodation' : 'Excludes accommodation'}`
+        : `Budget Scope: Focus on itinerary attractions, local dining, and intra-city transport (accommodation/flights excluded unless requested).`,
+      ...preferenceBlocks,
       input.weatherNotice ? `Weather Context: ${input.weatherNotice}` : null,
-      effectiveTaste
-        ? `Confirmed Trip & Profile Travel Preferences: ${JSON.stringify(effectiveTaste)}`
-        : null,
       input.nearbyPlaces.length > 0
         ? `Verified Real Places Nearby:\n${input.nearbyPlaces
             .map((p) => `- ${p.title} (${p.category}) [${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}] ${p.address}`)
@@ -2679,6 +2881,7 @@ export class AiOrchestrator {
     const effectiveTaste = _mergeTripAndProfileTaste(
       state.tripPreferences,
       profileTaste,
+      state.tripPreferencesConfirmed,
     );
     return [
       state.destination?.toLowerCase() ?? '',
@@ -2692,8 +2895,103 @@ export class AiOrchestrator {
       state.budgetType ?? '',
       [...state.travelInterests].sort().join(','),
       [...state.additionalPreferences].sort().join(','),
+      state.tripPreferencesConfirmed ? 'confirmed' : 'prefill',
       effectiveTaste ? JSON.stringify(effectiveTaste) : '',
     ].join('|');
+  }
+
+  /**
+   * Authoritative backend budget recalculation for:
+   * 1. Post-async DeepSeek pricing hydration (exact verified min–max & status).
+   * 2. Partial activity selection or stop reordering (recalculates affected routes & transport costs!).
+   */
+  async recalculateBudget(params: {
+    stops: AiRouteStop[];
+    userBudgetAmount: number;
+    userBudgetCurrency: string;
+    destinationCurrency: string;
+    budgetType: 'PER_PERSON' | 'TOTAL_GROUP';
+    groupSize: number;
+    adultsCount?: number | null;
+    childrenCount?: number | null;
+    budgetIncludesAccommodation?: boolean | null;
+    budgetIncludesFlights?: boolean | null;
+    pricingStatus?: 'PENDING' | 'COMPLETE';
+    optimizationApplied?: boolean;
+    optimizationNote?: string | null;
+    recomputeRoutes?: boolean;
+    weatherNotice?: string | null;
+    travelTaste?: TravelTasteInput;
+    additionalPreferences?: string[];
+  }): Promise<BudgetSummary> {
+    const res = await this.recalculateBudgetWithRoutes(params);
+    return res.budgetSummary;
+  }
+
+  async recalculateBudgetWithRoutes(params: {
+    stops: AiRouteStop[];
+    userBudgetAmount: number;
+    userBudgetCurrency: string;
+    destinationCurrency: string;
+    budgetType: 'PER_PERSON' | 'TOTAL_GROUP';
+    groupSize: number;
+    adultsCount?: number | null;
+    childrenCount?: number | null;
+    budgetIncludesAccommodation?: boolean | null;
+    budgetIncludesFlights?: boolean | null;
+    pricingStatus?: 'PENDING' | 'COMPLETE';
+    optimizationApplied?: boolean;
+    optimizationNote?: string | null;
+    recomputeRoutes?: boolean;
+    weatherNotice?: string | null;
+    travelTaste?: TravelTasteInput;
+    additionalPreferences?: string[];
+  }): Promise<{ budgetSummary: BudgetSummary; stops: AiRouteStop[] }> {
+    const snapshot = await this.fxService.createSnapshot({
+      baseCurrency: params.userBudgetCurrency,
+      destinationCurrency: params.destinationCurrency,
+    });
+
+    let workingStops = params.stops;
+    let transportSegments = undefined;
+
+    if (params.recomputeRoutes) {
+      const budgetUsd =
+        params.userBudgetAmount * snapshot.baseToUsdRate;
+      const distinctDays = new Set(params.stops.map((s) => s.dayIndex)).size || 1;
+      const dailyBudgetPerPersonUsd =
+        budgetUsd / Math.max(1, params.groupSize) / distinctDays;
+      const planned = await planItineraryTransport({
+        stops: params.stops,
+        geoapify: this.geoapify,
+        effectiveTaste: params.travelTaste,
+        additionalPreferences: params.additionalPreferences,
+        weatherNotice: params.weatherNotice,
+        groupSize: params.groupSize,
+        dailyBudgetPerPersonUsd,
+      });
+      workingStops = planned.stops;
+      transportSegments = planned.segments;
+    }
+
+    const budgetSummary = await calculateItineraryBudget({
+      stops: workingStops,
+      transportSegments,
+      userBudgetAmount: params.userBudgetAmount,
+      budgetType: params.budgetType,
+      groupSize: params.groupSize,
+      adultsCount: params.adultsCount,
+      childrenCount: params.childrenCount,
+      budgetIncludesAccommodation: params.budgetIncludesAccommodation,
+      budgetIncludesFlights: params.budgetIncludesFlights,
+      pricingStatus: params.pricingStatus ?? 'COMPLETE',
+      snapshot,
+      fxService: this.fxService,
+      optimizationApplied: params.optimizationApplied,
+      optimizationNote: params.optimizationNote ?? null,
+    });
+
+    return { budgetSummary, stops: workingStops };
   }
 
   clearCache(): void {
@@ -2852,15 +3150,31 @@ function _hostLabel(url: string): string {
 
 /**
  * Merges conversation-confirmed tripPreferences over Profile travelTaste so
- * trip-specific overrides take highest priority without modifying Profile,
- * while preserving all unset Profile preference dimensions.
+ * trip-specific overrides take highest priority without modifying Profile.
+ *
+ * CRITICAL: Once `tripPreferencesConfirmed === true`, the user's confirmed
+ * trip-scoped selections are authoritative for THIS trip — unchecked Profile
+ * items MUST NOT be re-injected!
  */
-function _mergeTripAndProfileTaste(
+export function _mergeTripAndProfileTaste(
   tripPrefs: TravelTasteInput | null | undefined,
   profileTaste: TravelTasteInput | undefined,
+  tripPreferencesConfirmed = false,
 ): TravelTasteInput | undefined {
   if (!tripPrefs && !profileTaste) return undefined;
   if (!tripPrefs) return profileTaste;
+  if (tripPreferencesConfirmed) {
+    return {
+      companions:
+        tripPrefs.companions.length > 0
+          ? [...tripPrefs.companions]
+          : [...(profileTaste?.companions ?? [])],
+      interests: [...tripPrefs.interests],
+      surprises: [...tripPrefs.surprises],
+      avoidances: [...tripPrefs.avoidances],
+      specialNeeds: [...tripPrefs.specialNeeds],
+    };
+  }
   if (!profileTaste) return tripPrefs;
   return {
     companions:
@@ -2884,4 +3198,72 @@ function _mergeTripAndProfileTaste(
         ? tripPrefs.specialNeeds
         : profileTaste.specialNeeds,
   };
+}
+
+/**
+ * Formats ALL confirmed preference dimensions with explicit semantics so BOTH
+ * Gemini and Groq apply Interests, Experiences, Surprises, Avoidances (MUST AVOID),
+ * Dietary Requirements, and Accessibility Requirements accurately.
+ */
+export function _formatStructuredPreferencesForPrompt(
+  travelInterests: string[],
+  effectiveTaste: TravelTasteInput | undefined,
+  additionalPreferences: string[],
+): string[] {
+  const blocks: string[] = [];
+  if (travelInterests.length > 0) {
+    blocks.push(`Travel Interests (core categories): ${travelInterests.join(', ')}`);
+  }
+  if (effectiveTaste) {
+    if (effectiveTaste.companions.length > 0) {
+      blocks.push(`Travel Companions Style: ${effectiveTaste.companions.join(', ')}`);
+    }
+    const specificExperiences = effectiveTaste.interests.filter(
+      (x) => !travelInterests.some((c) => c.toLowerCase() === x.toLowerCase()),
+    );
+    if (specificExperiences.length > 0) {
+      blocks.push(`Preferred Travel Experiences: ${specificExperiences.join(', ')}`);
+    }
+    if (effectiveTaste.surprises.length > 0) {
+      blocks.push(`Preferred Surprises & Extras: ${effectiveTaste.surprises.join(', ')}`);
+    }
+    if (effectiveTaste.avoidances.length > 0) {
+      const rules = effectiveTaste.avoidances.map((a) => {
+        if (/early.*6\s*am/i.test(a)) return `${a} (NEVER schedule stops before 09:00)`;
+        if (/overcrowded/i.test(a)) return `${a} (keep 3–4 relaxed stops/day with breaks)`;
+        if (/long\s*queue/i.test(a)) return `${a} (prefer off-peak times, reservations, or lower-queue spots)`;
+        if (/heavy\s*walking/i.test(a)) return `${a} (tightly cluster nearby stops and avoid long walking chains)`;
+        if (/overpriced/i.test(a)) return `${a} (prefer authentic, fair-value local spots)`;
+        return a;
+      });
+      blocks.push(
+        `STRICT AVOIDANCES (MUST AVOID — NEVER INCLUDE THESE): ${rules.join('; ')}`,
+      );
+    }
+    if (effectiveTaste.specialNeeds.length > 0) {
+      const dietary: string[] = [];
+      const accessibility: string[] = [];
+      for (const need of effectiveTaste.specialNeeds) {
+        if (/wheelchair|stroller|accessible/i.test(need)) {
+          accessibility.push(need);
+        } else {
+          dietary.push(need);
+        }
+      }
+      if (dietary.length > 0) {
+        blocks.push(
+          `STRICT DIETARY REQUIREMENTS: ${dietary.join(', ')} (respect strictly; never equate pork-free with halal-certified; include allergy verification note if applicable)`,
+        );
+      }
+      if (accessibility.length > 0) {
+        blocks.push(
+          `STRICT ACCESSIBILITY REQUIREMENTS: ${accessibility.join(', ')} (prioritize step-free, accessible venues and routes)`,
+        );
+      }
+    }
+  }
+  if (additionalPreferences.length > 0) {
+    blocks.push(`Additional Constraints: ${additionalPreferences.join(', ')}`);
+  }
+  return blocks;
 }

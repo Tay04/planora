@@ -76,6 +76,24 @@ function extractLocationScope(
     }
   }
 
+  // Check explicit "<City>, <Country>" before falling back to country-only
+  for (const key of COUNTRY_KEYS_SORTED) {
+    if (key.length < 3) continue;
+    const cityCountryRegex = new RegExp(
+      `([A-Za-z][A-Za-z\\s'-]{1,30})\\s*,\\s*${escapeRegex(key)}\\b`,
+      'i',
+    );
+    const match = cityCountryRegex.exec(text);
+    if (match?.[1]) {
+      const cityCandidate = match[1]
+        .replace(/^(?:visit|go\s+to|trip\s+to|in|around|near|for|to|choose)\s+/i, '')
+        .trim();
+      if (cityCandidate.length >= 2 && cityCandidate.toLowerCase() !== key) {
+        return `${cityCandidate}, ${COUNTRY_ONLY_NAMES[key]!.country}`;
+      }
+    }
+  }
+
   // Check country names (e.g. "Malaysia", "Japan", "Thailand")
   for (const key of COUNTRY_KEYS_SORTED) {
     if (key.length < 3) continue;
@@ -354,7 +372,10 @@ export function classifyAiIntent(
   // 5. Explicit Itinerary Creation / Modification Signals
   // ---------------------------------------------------------------------------
   const hasExplicitItineraryRequest =
-    /\b(plan (?:a|an|my|our)|create (?:a|an|my|our)?\s*(?:personalized\s*)?(?:trip|itinerary|travel plan)|build (?:a|an|my|our)?\s*(?:trip|itinerary|travel plan)|generate (?:a|an|my|our)?\s*(?:trip|itinerary|travel plan)|make (?:a|an|my|our)?\s*(?:\d+\s*-?\s*days?\s*)?(?:trip|itinerary|travel plan)|help me plan (?:a|my|our)|design (?:a|my) itinerary|day-by-day itinerary|\d+\s*-?\s*day\s+(?:trip|itinerary|plan|holiday|vacation))\b/i.test(
+    /\b(?:plan|create|build|generate|make|design)\s+(?:a|an|my|our)?\s*(?:\d+\s*-?\s*days?\s*)?(?:(?:solo|couple|family|group|personalized|budget|cultural|food|travel|detailed|custom)\s+){0,3}(?:trip|itinerary|travel\s+plan|travel\s+itinerary|holiday|vacation)\b/i.test(
+      lower,
+    ) ||
+    /\b(?:help me plan (?:a|my|our)|day-by-day itinerary|\d+\s*-?\s*day\s+(?:(?:solo|couple|family|group|travel|cultural|food)\s+){0,2}(?:trip|itinerary|plan|holiday|vacation))\b/i.test(
       lower,
     ) ||
     /\b(?:i|we)\s+(?:want to|would like to|plan to|am planning to|are planning to|'d like to)\s+(?:visit|spend|travel to|go to|take a trip to)\s+[a-z0-9]/i.test(

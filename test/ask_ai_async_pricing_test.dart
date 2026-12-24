@@ -121,6 +121,17 @@ class _AsyncPricingAskAiRepository implements AskAiRepository {
     pricingStreamRequests++;
     return pricingStreamController.stream;
   }
+
+  @override
+  Future<AiBudgetSummary?> recalculateBudget({
+    required List<AiStopDraft> stops,
+    required AiBudgetSummary currentSummary,
+    String pricingStatus = 'COMPLETE',
+    bool? budgetIncludesAccommodation,
+    bool? budgetIncludesFlights,
+    CancelToken? cancelToken,
+  }) async =>
+      null;
 }
 
 void main() {

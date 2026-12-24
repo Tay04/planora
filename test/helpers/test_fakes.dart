@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:latlong2/latlong.dart';
@@ -287,6 +288,9 @@ class FakeTripRepository implements TripRepository {
   final _versionsController = StreamController<String>.broadcast();
   int _idSeq = 100;
   Object? failNextBatchAddError;
+  Object? failNextAtomicSaveError;
+  bool simulateNetworkDropAfterCommit = false;
+  int createTripWithStopsCallCount = 0;
 
   static List<Trip> _defaultTrips() {
     final now = DateTime(2026, 12, 10);
@@ -588,6 +592,143 @@ class FakeTripRepository implements TripRepository {
       forceNew: true,
     );
     _tripsController.add(null);
+    return trip;
+  }
+
+  @override
+  Future<Trip> createTripWithStops({
+    required String uid,
+    required String ownerName,
+    required String ownerInitials,
+    String? ownerPhotoUrl,
+    required String saveOperationId,
+    required String title,
+    required String destinationCity,
+    required List<TripStop> stops,
+    TravelDateMode travelDateMode = TravelDateMode.specificDates,
+    DateTime? startDate,
+    DateTime? endDate,
+    int? tripDuration,
+    String? preferredTravelPeriod,
+    int? groupSize,
+    String? budgetType,
+    String? budgetCurrency,
+    int? userBudgetMinor,
+    String destinationCountry = '',
+    double destinationLat = 0,
+    double destinationLng = 0,
+    bool createdWithAI = true,
+    String baseCurrency = 'SGD',
+    int budgetMinor = 0,
+    Map<String, List<String>>? travelPreferences,
+    Map<String, dynamic>? aiBudgetSummary,
+  }) async {
+    createTripWithStopsCallCount++;
+    final tripId = FirestoreTripRepository.deterministicAiTripId(
+      uid,
+      saveOperationId,
+    );
+
+    if (failNextAtomicSaveError != null) {
+      final err = failNextAtomicSaveError!;
+      failNextAtomicSaveError = null;
+      // Atomic failure: ZERO Trip and ZERO Stops written!
+      throw err;
+    }
+
+    // Idempotent recovery: if already committed under this saveOperationId, return existing Trip
+    final existingIdx = _trips.indexWhere((t) => t.id == tripId);
+    if (existingIdx != -1) {
+      return _trips[existingIdx];
+    }
+
+    final now = DateTime.now();
+    final isFlexible = travelDateMode == TravelDateMode.flexibleDuration ||
+        startDate == null ||
+        endDate == null;
+    final trip = Trip(
+      id: tripId,
+      title: title.trim().isEmpty ? 'Untitled Trip' : title.trim(),
+      destination: TripDestination(
+        city: destinationCity,
+        country: destinationCountry,
+        lat: destinationLat,
+        lng: destinationLng,
+      ),
+      travelDateMode: isFlexible
+          ? TravelDateMode.flexibleDuration
+          : TravelDateMode.specificDates,
+      startDate: isFlexible ? null : startDate,
+      endDate: isFlexible ? null : endDate,
+      tripDuration: (tripDuration ??
+              (!isFlexible ? (endDate.difference(startDate).inDays + 1) : 1))
+          .clamp(1, 30),
+      preferredTravelPeriod: preferredTravelPeriod,
+      groupSize: groupSize,
+      budgetType: budgetType,
+      budgetCurrency: budgetCurrency,
+      userBudgetMinor: userBudgetMinor,
+      status: TripStatus.upcoming,
+      createdBy: uid,
+      createdWithAI: createdWithAI,
+      aiSaveOperationId: saveOperationId,
+      travelPreferences: travelPreferences,
+      aiBudgetSummary: aiBudgetSummary,
+      memberIds: [uid],
+      members: {
+        uid: TripMember(
+          uid: uid,
+          name: ownerName,
+          initials: ownerInitials,
+          role: 'owner',
+          photoUrl: ownerPhotoUrl,
+        ),
+      },
+      ledgerConfig: TripLedgerConfig(
+        baseCurrency: baseCurrency,
+        budgetMinor: budgetMinor,
+      ),
+      stopCount: stops.length,
+      totalSpentMinor: 0,
+      updatedAt: now,
+    );
+
+    final createdStops = <TripStop>[
+      for (int i = 0; i < stops.length; i++)
+        TripStop(
+          id: 'stop_$i',
+          dayIndex: stops[i].dayIndex,
+          orderRank: stops[i].orderRank,
+          title: stops[i].title,
+          category: stops[i].category,
+          startTime: stops[i].startTime,
+          endTime: stops[i].endTime,
+          statusBadge: stops[i].statusBadge,
+          note: stops[i].note,
+          address: stops[i].address,
+          lat: stops[i].lat,
+          lng: stops[i].lng,
+          imageUrl: stops[i].imageUrl,
+          pricing: stops[i].pricing,
+          transitToNext: stops[i].transitToNext,
+          updatedBy: uid,
+        ),
+    ];
+
+    _trips.insert(0, trip);
+    _stopsByTrip[tripId] = createdStops;
+    _tripsController.add(null);
+    _stopsController.add(tripId);
+
+    if (simulateNetworkDropAfterCommit) {
+      simulateNetworkDropAfterCommit = false;
+      throw FirebaseException(
+        plugin: 'cloud_firestore',
+        code: 'unavailable',
+        message: 'Simulated network interruption after server commit.',
+      );
+    }
+
     return trip;
   }
 
@@ -1536,6 +1677,17 @@ class FakeAskAiRepository implements AskAiRepository {
     );
     if (res.isNotEmpty) yield res;
   }
+
+  @override
+  Future<AiBudgetSummary?> recalculateBudget({
+    required List<AiStopDraft> stops,
+    required AiBudgetSummary currentSummary,
+    String pricingStatus = 'COMPLETE',
+    bool? budgetIncludesAccommodation,
+    bool? budgetIncludesFlights,
+    CancelToken? cancelToken,
+  }) async =>
+      null;
 }
 
 class FakeGeoWeatherRepository implements GeoWeatherRepository {

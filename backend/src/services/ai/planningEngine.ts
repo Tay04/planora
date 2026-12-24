@@ -201,6 +201,10 @@ export async function evaluateTravelPlanningTurn(params: {
           ? sd.city
           : `${sd.city}, ${sd.country}`;
       state.destination = formatted;
+      state.destinationCity = sd.city;
+      state.destinationCountry = sd.country || null;
+      state.destinationPlaceId = sd.placeId ?? null;
+      state.destinationLevel = 'CITY';
       state.pendingCountryOnly = null;
       if (sd.countryCode) state.countryCode = sd.countryCode.toUpperCase();
       if (typeof sd.lat === 'number' && Number.isFinite(sd.lat)) {
@@ -244,11 +248,27 @@ export async function evaluateTravelPlanningTurn(params: {
       if (durErr) validationErrors.push(durErr);
       else stateMutated = true;
     }
+    if (sel.adults !== undefined || sel.children !== undefined) {
+      const a = Math.max(0, Math.round(sel.adults ?? 0));
+      const c = Math.max(0, Math.round(sel.children ?? 0));
+      if (a + c >= 1 && a + c <= 50) {
+        state.adultsCount = a;
+        state.childrenCount = c;
+        if (sel.groupSize === undefined) {
+          state.groupSize = a + c;
+        }
+        stateMutated = true;
+      }
+    }
     if (sel.groupSize !== undefined) {
       if (!Number.isInteger(sel.groupSize) || sel.groupSize < 1 || sel.groupSize > 50) {
         validationErrors.push('Group size must be a whole number of at least 1 traveller.');
       } else {
         state.groupSize = sel.groupSize;
+        if (sel.adults === undefined && sel.children === undefined) {
+          state.adultsCount = sel.groupSize;
+          state.childrenCount = 0;
+        }
         stateMutated = true;
       }
     }
@@ -274,6 +294,13 @@ export async function evaluateTravelPlanningTurn(params: {
         avoidances: [...sel.tripPreferences.avoidances],
         specialNeeds: [...sel.tripPreferences.specialNeeds],
       };
+      if (
+        sel.tripPreferencesConfirmed === true ||
+        sel.travelInterests !== undefined ||
+        sel.destinationAction === 'REFINE_PREFERENCES'
+      ) {
+        state.tripPreferencesConfirmed = true;
+      }
       stateMutated = true;
     }
     if (sel.travelInterests && sel.travelInterests.length > 0) {
@@ -325,6 +352,7 @@ export async function evaluateTravelPlanningTurn(params: {
       // Clear stale trip-level preference overrides & previous exclusions while preserving
       // every already-collected trip field (dates, duration, group size, budget, etc.).
       state.tripPreferences = null;
+      state.tripPreferencesConfirmed = false;
       state.recommendedDestinations = [];
       explicitRecommendationIntent = {
         mode: 'RECOMMEND',
@@ -383,6 +411,7 @@ export async function evaluateTravelPlanningTurn(params: {
       const effectiveTaste = _effectiveTasteForPrefill(
         state.tripPreferences,
         params.request.travelTaste,
+        state.tripPreferencesConfirmed,
       );
       return {
         state,
@@ -416,6 +445,7 @@ export async function evaluateTravelPlanningTurn(params: {
       const effectiveTaste = _effectiveTasteForPrefill(
         state.tripPreferences,
         params.request.travelTaste,
+        state.tripPreferencesConfirmed,
       );
       return {
         state,
@@ -568,7 +598,11 @@ export async function evaluateTravelPlanningTurn(params: {
       currencyOptions: _currencyOptionsForState(state),
       prefillHint: _buildPrefillHint(
         state.currentQuestion,
-        _effectiveTasteForPrefill(state.tripPreferences, params.request.travelTaste),
+        _effectiveTasteForPrefill(
+          state.tripPreferences,
+          params.request.travelTaste,
+          state.tripPreferencesConfirmed,
+        ),
       ),
     };
   }
@@ -612,7 +646,11 @@ export async function evaluateTravelPlanningTurn(params: {
       currencyOptions: _currencyOptionsForState(state),
       prefillHint: _buildPrefillHint(
         previousQuestion,
-        _effectiveTasteForPrefill(state.tripPreferences, params.request.travelTaste),
+        _effectiveTasteForPrefill(
+          state.tripPreferences,
+          params.request.travelTaste,
+          state.tripPreferencesConfirmed,
+        ),
       ),
     };
   }
@@ -632,6 +670,7 @@ export async function evaluateTravelPlanningTurn(params: {
     const effectiveTaste = _effectiveTasteForPrefill(
       state.tripPreferences,
       params.request.travelTaste,
+      state.tripPreferencesConfirmed,
     );
     const prefillHint = _buildPrefillHint(nextField, effectiveTaste);
 
@@ -743,6 +782,28 @@ async function _extractDestination(
   isRecommendationQuery = false,
 ): Promise<{ changed: boolean; error?: string }> {
   const lower = text.toLowerCase();
+  const askingDest =
+    previousQuestion === 'destination' || previousQuestion === 'destinationCity';
+  const hasConfirmedCity =
+    Boolean(state.destination) &&
+    (state.destinationLevel === 'CITY' || state.pendingCountryOnly == null);
+
+  // Never let non-destination answers (dates, budget, travellers, preferences) overwrite
+  // an already-confirmed city unless the user explicitly asks to change/switch destination.
+  const explicitDestinationChange =
+    /\b(?:change\s+destination|switch\s+destination|instead\s+(?:visit|go\s+to)|plan\s+(?:a\s+)?(?:new\s+)?trip\s+to)\b/i.test(
+      lower,
+    );
+  if (hasConfirmedCity && !askingDest && !explicitDestinationChange && !isRecommendationQuery) {
+    // Still allow explicit known city if user explicitly says "trip to <OtherCity>"
+    const explicitOtherCity =
+      /\b(?:visit|go\s+to|going\s+to|travel(?:ling|ing)?\s+to|trip\s+to|fly(?:ing)?\s+to)\s+([A-Za-z][A-Za-z\s'-]{1,40})/i.exec(
+        text,
+      );
+    if (!explicitOtherCity) {
+      return { changed: false };
+    }
+  }
 
   // 1. Check known cities first (longest name match first so "kuala lumpur" beats shorter tokens)
   if (!isRecommendationQuery) {
@@ -757,25 +818,102 @@ async function _extractDestination(
             : `${info.city}, ${info.country}`;
         const changed = state.destination !== formatted;
         state.destination = formatted;
+        state.destinationCity = info.city;
+        state.destinationCountry = info.country;
+        state.destinationLevel = 'CITY';
         state.pendingCountryOnly = null;
         state.countryCode = info.countryCode;
         state.destinationCurrency = info.currency;
+        if (changed) {
+          state.destinationLat = null;
+          state.destinationLng = null;
+          state.destinationPlaceId = null;
+        }
         return { changed };
       }
     }
   }
 
-  // 2. Check country-only mention (e.g. "I want to visit Japan" -> ask which city, or scope recommendations!)
+  // 1.5. Check explicit "<City>, <Country>" pattern BEFORE country-only fallback!
+  // Prevents cities outside KNOWN_CITIES (e.g., "Ipoh, Malaysia", "Sandakan, Malaysia", "Da Lat, Vietnam")
+  // from being misclassified as country-only "Malaysia" / "Japan" / "Vietnam".
   const countryKeys = Object.keys(COUNTRY_ONLY_NAMES).sort((a, b) => b.length - a.length);
+  if (!isRecommendationQuery) {
+    for (const countryKey of countryKeys) {
+      const cityCommaCountryRegex = new RegExp(
+        `([A-Za-z][A-Za-z\\s'-]{1,50})\\s*,\\s*${_escapeRegex(countryKey)}\\b`,
+        'i',
+      );
+      const commaMatch = cityCommaCountryRegex.exec(text.trim());
+      if (commaMatch?.[1]) {
+        const beforeComma = commaMatch[1].trim();
+        // Extract only the city portion after any leading conversational phrase
+        const afterVerb = beforeComma.replace(
+          /^.*\b(?:visit|go\s+to|going\s+to|travel(?:ling|ing)?\s+to|trip\s+to|heading\s+to|fly(?:ing)?\s+to|plan\s+(?:a\s+)?trip\s+to|in|choose|select|pick)\s+/i,
+          '',
+        );
+        const rawCity = afterVerb
+          .replace(/^(?:a|an|the|my|our|to|in|for)\s+/i, '')
+          .trim();
+        const info = COUNTRY_ONLY_NAMES[countryKey]!;
+        if (
+          rawCity.length >= 2 &&
+          rawCity.length <= 40 &&
+          rawCity.toLowerCase() !== countryKey &&
+          !/^(tomorrow|today|yesterday|next week|yes|no|solo|food|culture|flexible|specific|\d+(\s*days?)?)$/i.test(
+            rawCity,
+          )
+        ) {
+          const titledCity = _toTitleCase(rawCity);
+          const formatted = `${titledCity}, ${info.country}`;
+          state.destination = formatted;
+          state.destinationCity = titledCity;
+          state.destinationCountry = info.country;
+          state.destinationLevel = 'CITY';
+          state.pendingCountryOnly = null;
+          state.countryCode = info.countryCode;
+          state.destinationCurrency = detectCurrencyFromCountry(info.countryCode);
+
+          // Opportunistically ground exact lat/lng/placeId via Geoapify without ever downgrading to country-only
+          if (geoapify) {
+            try {
+              const search = await geoapify.searchPlaces({ query: formatted, limit: 1 });
+              const top = search.data[0];
+              if (top) {
+                state.destinationLat = top.lat;
+                state.destinationLng = top.lng;
+                state.destinationPlaceId = top.placeId ?? null;
+                if (top.city && top.city.trim().length >= 2) {
+                  state.destinationCity = top.city.trim();
+                  state.destination = `${top.city.trim()}, ${info.country}`;
+                }
+              }
+            } catch {
+              // Keep parsed "<City>, <Country>" cleanly
+            }
+          }
+          return { changed: true };
+        }
+      }
+    }
+  }
+
+  // 2. Check country-only mention (ONLY when no city was matched and no city is already confirmed)
   for (const key of countryKeys) {
     const regex = new RegExp(`\\b${_escapeRegex(key)}\\b`, 'i');
     if (regex.test(lower)) {
       const info = COUNTRY_ONLY_NAMES[key]!;
-      if (!state.destination || previousQuestion === 'destination' || isRecommendationQuery) {
-        state.pendingCountryOnly = info.country;
-        state.countryCode = info.countryCode;
-        state.destinationCurrency = detectCurrencyFromCountry(info.countryCode);
-        return { changed: true };
+      if ((!state.destination && !hasConfirmedCity) || previousQuestion === 'destination' || isRecommendationQuery) {
+        if (!hasConfirmedCity || previousQuestion === 'destination' || isRecommendationQuery) {
+          state.pendingCountryOnly = info.country;
+          state.destinationCountry = info.country;
+          if (!state.destination) {
+            state.destinationLevel = 'COUNTRY';
+          }
+          state.countryCode = info.countryCode;
+          state.destinationCurrency = detectCurrencyFromCountry(info.countryCode);
+          return { changed: true };
+        }
       }
     }
   }
@@ -786,8 +924,6 @@ async function _extractDestination(
   }
 
   // 3. Explicit destination phrase or direct answer to destination / destinationCity question
-  const askingDest =
-    previousQuestion === 'destination' || previousQuestion === 'destinationCity';
   const explicitMatch =
     /(?:visit|go to|going to|travel(?:ling|ing)? to|trip to|heading to|fly(?:ing)? to|in)\s+([A-Za-z][A-Za-z\s'-]{1,40})(?=\s+(?:from|for|with|on|in|next|this|my|budget|\d)|[.,!?]|$)/i.exec(
       text,
@@ -823,6 +959,10 @@ async function _extractDestination(
           ? `${city}, ${country}`
           : city;
         state.destination = formatted;
+        state.destinationCity = city;
+        state.destinationCountry = country || null;
+        state.destinationPlaceId = top.placeId ?? null;
+        state.destinationLevel = 'CITY';
         state.pendingCountryOnly = null;
         state.destinationLat = top.lat;
         state.destinationLng = top.lng;
@@ -848,6 +988,9 @@ async function _extractDestination(
   if (state.pendingCountryOnly && askingDest && /^[A-Za-z][A-Za-z\s'-]{1,35}$/.test(candidateRaw)) {
     const titled = _toTitleCase(candidateRaw);
     state.destination = `${titled}, ${state.pendingCountryOnly}`;
+    state.destinationCity = titled;
+    state.destinationCountry = state.pendingCountryOnly;
+    state.destinationLevel = 'CITY';
     state.pendingCountryOnly = null;
     return { changed: true };
   }
@@ -1186,9 +1329,35 @@ function _extractGroupSize(
 
   // Solo
   if (/\b(solo|just me|by myself|alone|only me)\b/i.test(lower)) {
-    const changed = state.groupSize !== 1;
+    const changed =
+      state.groupSize !== 1 || state.adultsCount !== 1 || state.childrenCount !== 0;
     state.groupSize = 1;
+    state.adultsCount = 1;
+    state.childrenCount = 0;
     return { changed };
+  }
+
+  // Explicit adults + children breakdown (e.g., "2 adults and 2 children", "2 adults, 1 kid")
+  const adultChildMatch =
+    /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s*adults?\b[\s,&+]*(?:and\s+)?(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s*(?:children|child|kids?)\b/i.exec(
+      lower,
+    );
+  if (adultChildMatch) {
+    const aRaw = adultChildMatch[1]!.toLowerCase();
+    const cRaw = adultChildMatch[2]!.toLowerCase();
+    const adults = WORD_NUMBERS[aRaw] ?? Number(aRaw);
+    const children = WORD_NUMBERS[cRaw] ?? Number(cRaw);
+    const total = adults + children;
+    if (Number.isInteger(adults) && Number.isInteger(children) && total >= 1 && total <= 50) {
+      const changed =
+        state.groupSize !== total ||
+        state.adultsCount !== adults ||
+        state.childrenCount !== children;
+      state.groupSize = total;
+      state.adultsCount = adults;
+      state.childrenCount = children;
+      return { changed };
+    }
   }
 
   // Couple / Me and my boyfriend/girlfriend/partner/spouse/wife/husband
@@ -1407,6 +1576,29 @@ function _extractBudgetAndCurrency(
     }
   }
 
+  if (/\b(?:includ(?:e|es|ing)|with|covers?)\s+(?:hotel|hotels|accommodation|lodging|stay)\b/i.test(lower)) {
+    if (state.budgetIncludesAccommodation !== true) {
+      state.budgetIncludesAccommodation = true;
+      changed = true;
+    }
+  } else if (/\b(?:exclud(?:e|es|ing)|without|no|not\s+including)\s+(?:hotel|hotels|accommodation|lodging|stay)\b/i.test(lower)) {
+    if (state.budgetIncludesAccommodation !== false) {
+      state.budgetIncludesAccommodation = false;
+      changed = true;
+    }
+  }
+  if (/\b(?:includ(?:e|es|ing)|with|covers?)\s+(?:flight|flights|airfare)\b/i.test(lower)) {
+    if (state.budgetIncludesFlights !== true) {
+      state.budgetIncludesFlights = true;
+      changed = true;
+    }
+  } else if (/\b(?:exclud(?:e|es|ing)|without|no|not\s+including)\s+(?:flight|flights|airfare)\b/i.test(lower)) {
+    if (state.budgetIncludesFlights !== false) {
+      state.budgetIncludesFlights = false;
+      changed = true;
+    }
+  }
+
   return { changed, inferredNotice };
 }
 
@@ -1436,7 +1628,13 @@ function _extractInterests(
     ['Shopping', /\b(shopping|malls?|boutiques?|markets?|souvenirs?)\b/i],
     ['Photography', /\b(photography|photo\s+spots?|scenic|views?)\b/i],
     ['Theme Parks', /\b(theme\s+parks?|disneyland|universal\s+studios)\b/i],
-    ['Family-Friendly', /\b(kid[- ]friendly|family[- ]friendly|children)\b/i],
+    ['Family-Friendly', /\b(kid[- ]friendly|family[- ]friendly|children|kids)\b/i],
+    ['Avoid Heavy Walking', /\b(avoid\s+heavy\s+walking|less\s+walking|minimal\s+walking|light\s+walking|not\s+too\s+much\s+walking|prefer\s+not\s+to\s+walk\s+too\s+much)\b/i],
+    ['No Early Starts', /\b(avoid\s+early|no\s+early\s+starts?|sleep\s+in|late\s+start)\b/i],
+    ['Halal-Friendly', /\b(halal)\b/i],
+    ['Vegetarian / Vegan', /\b(vegetarian|vegan|plant[- ]based)\b/i],
+    ['Wheelchair Accessible', /\b(wheelchair|step[- ]free|accessible)\b/i],
+    ['Stroller Friendly', /\b(stroller|pram)\b/i],
   ];
 
   for (const [label, pattern] of extraPatterns) {
@@ -1609,7 +1807,30 @@ function _suggestionsForQuestion(
 function _effectiveTasteForPrefill(
   tripPreferences: TravelTasteInput | null | undefined,
   profileTaste: TravelTasteInput | undefined,
+  tripPreferencesConfirmed = false,
 ): TravelTasteInput | undefined {
+  // Once user explicitly confirmed trip-scoped preferences in Ask AI, treat them as
+  // authoritative for THIS trip so unchecked Profile items are NEVER resurrected.
+  if (tripPreferencesConfirmed && tripPreferences) {
+    const confirmed: TravelTasteInput = {
+      companions:
+        tripPreferences.companions.length > 0
+          ? tripPreferences.companions
+          : (profileTaste?.companions ?? []),
+      interests: [...tripPreferences.interests],
+      surprises: [...tripPreferences.surprises],
+      avoidances: [...tripPreferences.avoidances],
+      specialNeeds: [...tripPreferences.specialNeeds],
+    };
+    const hasAny =
+      confirmed.companions.length > 0 ||
+      confirmed.interests.length > 0 ||
+      confirmed.surprises.length > 0 ||
+      confirmed.avoidances.length > 0 ||
+      confirmed.specialNeeds.length > 0;
+    return hasAny ? confirmed : undefined;
+  }
+
   const merged: TravelTasteInput = {
     companions:
       tripPreferences && tripPreferences.companions.length > 0

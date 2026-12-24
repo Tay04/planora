@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -28,6 +29,7 @@ import '../../profile/domain/user_profile.dart';
 import '../data/ask_ai_repository.dart';
 import 'widgets/ask_ai_preference_cards.dart';
 import 'widgets/phase4_ai_modals.dart';
+import 'widgets/trip_overview_budget_card.dart';
 
 /// Ask AI Workspace:
 /// - Strict Firebase UID conversation isolation (brand-new users start completely empty!)
@@ -68,10 +70,13 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
   bool _isSending = false;
   bool _isBuildingTrip = false;
   final Map<String, String> _savedTripIdByCardKey = {};
+  final Map<String, String> _saveOperationIdByCardKey = {};
+  final Set<String> _inFlightSaveCardKeys = <String>{};
   final Map<String, Set<String>> _locallyAddedStopKeysByTrip = {};
   final Map<String, Set<String>> _checkingPriceStopKeysByMessageId = {};
   final Map<String, Map<int, PlacePricing>> _hydratedStopPricingByMessageId =
       {};
+  final Map<String, AiBudgetSummary> _hydratedBudgetSummaryByMessageId = {};
   final Map<String, CancelToken> _pricingCancelTokensByMessageId = {};
   AiProgressUpdate? _liveProgress;
   String? _errorMessage;
@@ -147,6 +152,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     _pricingCancelTokensByMessageId.clear();
     _checkingPriceStopKeysByMessageId.clear();
     _hydratedStopPricingByMessageId.clear();
+    _hydratedBudgetSummaryByMessageId.clear();
     _boundUid = newUid;
     _activeConversationId = null;
     _optimisticConv = null;
@@ -162,6 +168,8 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     _isSending = false;
     _isBuildingTrip = false;
     _savedTripIdByCardKey.clear();
+    _saveOperationIdByCardKey.clear();
+    _inFlightSaveCardKeys.clear();
     _locallyAddedStopKeysByTrip.clear();
     _liveProgress = null;
     _errorMessage = null;
@@ -966,18 +974,27 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     final card = msg.routeCard;
     if (card == null) return msg;
     final overrides = _hydratedStopPricingByMessageId[msg.id];
-    if (overrides == null || overrides.isEmpty) return msg;
-    final updatedStops = <AiStopDraft>[
-      for (int i = 0; i < card.stops.length; i++)
-        overrides.containsKey(i)
-            ? card.stops[i].copyWith(pricing: overrides[i])
-            : card.stops[i],
-    ];
+    final hydratedSummary = _hydratedBudgetSummaryByMessageId[msg.id];
+    if ((overrides == null || overrides.isEmpty) && hydratedSummary == null) {
+      return msg;
+    }
+    final updatedStops = (overrides == null || overrides.isEmpty)
+        ? card.stops
+        : <AiStopDraft>[
+            for (int i = 0; i < card.stops.length; i++)
+              overrides.containsKey(i)
+                  ? card.stops[i].copyWith(pricing: overrides[i])
+                  : card.stops[i],
+          ];
     final stillChecking =
         _checkingPriceStopKeysByMessageId[msg.id]?.isNotEmpty ?? false;
     return msg.copyWith(
       routeCard: card.copyWith(
         pricingStatus: stillChecking ? 'PENDING' : 'COMPLETE',
+        budgetSummary: hydratedSummary ?? card.budgetSummary,
+        totalEstimatedBudgetMinor:
+            hydratedSummary?.estimatedTotalDestinationMinor ??
+                card.totalEstimatedBudgetMinor,
         stops: updatedStops,
       ),
     );
@@ -1085,6 +1102,25 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           }
         }
 
+        // Recalculate authoritative backend budget summary with finalized verified pricing
+        AiBudgetSummary? recalculatedSummary;
+        if (card.budgetSummary != null) {
+          final finalizedStops = <AiStopDraft>[
+            for (int i = 0; i < card.stops.length; i++)
+              resolvedByIndex.containsKey(i)
+                  ? card.stops[i].copyWith(pricing: resolvedByIndex[i])
+                  : card.stops[i],
+          ];
+          recalculatedSummary = await aiRepo.recalculateBudget(
+            stops: finalizedStops,
+            currentSummary: card.budgetSummary!,
+            pricingStatus: 'COMPLETE',
+            budgetIncludesAccommodation:
+                planningState.budgetIncludesAccommodation,
+            budgetIncludesFlights: planningState.budgetIncludesFlights,
+          );
+        }
+
         if (mounted) {
           setState(() {
             final existingMap = _hydratedStopPricingByMessageId.putIfAbsent(
@@ -1092,12 +1128,16 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
               () => {},
             );
             existingMap.addAll(resolvedByIndex);
+            if (recalculatedSummary != null) {
+              _hydratedBudgetSummaryByMessageId[messageId] =
+                  recalculatedSummary;
+            }
             _checkingPriceStopKeysByMessageId.remove(messageId);
           });
         }
 
-        // Persist the finalized hydrated pricing once to conversation history
-        // and sync into an already-saved trip if the user saved early.
+        // Persist the finalized hydrated pricing & recalculated budget once
+        // to conversation history and sync into an already-saved trip if saved early.
         try {
           final existingList =
               ref.read(aiConversationsStreamProvider).value ??
@@ -1124,6 +1164,10 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
               return m.copyWith(
                 routeCard: rc.copyWith(
                   pricingStatus: 'COMPLETE',
+                  budgetSummary: recalculatedSummary ?? rc.budgetSummary,
+                  totalEstimatedBudgetMinor:
+                      recalculatedSummary?.estimatedTotalDestinationMinor ??
+                          rc.totalEstimatedBudgetMinor,
                   stops: updatedStops,
                 ),
               );
@@ -1143,9 +1187,10 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
 
           // If user already tapped "Save to Plans" while prices were checking,
           // push the verified pricing into the saved trip stops too.
-          final cardKey =
+          final fallbackCardKey =
               '${card.title.trim().toLowerCase()}|${card.city.trim().toLowerCase()}|${card.stops.length}';
-          final savedTripId = _savedTripIdByCardKey[cardKey];
+          final savedTripId = _savedTripIdByCardKey[messageId] ??
+              _savedTripIdByCardKey[fallbackCardKey];
           if (savedTripId != null && savedTripId.isNotEmpty) {
             final savedStops =
                 ref.read(tripStopsProvider(savedTripId)).value ??
@@ -1242,20 +1287,39 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     }
   }
 
-  String _friendlySaveError(Object err) {
-    final raw = err.toString().toLowerCase();
-    if (raw.contains('sign in') || raw.contains('unauthenticated')) {
-      return 'Please sign in to save this itinerary to your plans.';
+  String _friendlySaveError(Object err, {bool hasSignedInSession = true}) {
+    if (err is FirebaseException) {
+      final code = err.code.toLowerCase();
+      if (code == 'unauthenticated' ||
+          code == 'user-token-expired' ||
+          code == 'invalid-user-token' ||
+          !hasSignedInSession) {
+        return 'Your sign-in session has expired. Please sign in again and tap Retry.';
+      }
+      if (code == 'permission-denied') {
+        return 'Unable to save itinerary because Firestore rejected the write. Your plan is still here — tap Retry.';
+      }
+      if (code == 'unavailable' ||
+          code == 'deadline-exceeded' ||
+          code == 'aborted') {
+        return 'Connection interrupted while saving. Your plan is still here — tap Retry to resume safely without creating duplicates.';
+      }
     }
-    if (raw.contains('permission-denied') || raw.contains('permission')) {
-      return 'Unable to save itinerary due to account permissions. Please sign in again or retry.';
+    final raw = err.toString().toLowerCase();
+    if (!hasSignedInSession ||
+        raw.contains('sign in') ||
+        raw.contains('unauthenticated')) {
+      return 'Your sign-in session has expired. Please sign in again and tap Retry.';
+    }
+    if (raw.contains('permission-denied')) {
+      return 'Unable to save itinerary because Firestore rejected the write. Your plan is still here — tap Retry.';
     }
     if (raw.contains('network') ||
         raw.contains('unavailable') ||
         raw.contains('timeout')) {
-      return 'Network unavailable while saving your itinerary. Please check your connection and try again.';
+      return 'Connection interrupted while saving. Your plan is still here — tap Retry to resume safely without creating duplicates.';
     }
-    return 'Unable to save this itinerary right now. Your plan is still here — please try again.';
+    return 'Unable to save this itinerary right now. Your plan is still here — tap Retry.';
   }
 
   Future<void> _buildItineraryFromCard(
@@ -1265,9 +1329,10 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
     String? cardKey,
     List<AiStopDraft>? selectedStops,
   }) async {
-    if (_isBuildingTrip) return;
+    final lockKey = cardKey ?? '${card.title}_${card.stops.length}';
+    if (_isBuildingTrip || _inFlightSaveCardKeys.contains(lockKey)) return;
 
-    // Prevent duplicate trips from double-tapping Save to Plans on the same card
+    // Prevent duplicate trips from double-tapping Save to Plans on an already-saved card
     if (cardKey != null &&
         (state.linkedTripId == null || state.linkedTripId!.isEmpty) &&
         _savedTripIdByCardKey.containsKey(cardKey)) {
@@ -1276,12 +1341,15 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
       return;
     }
 
+    _inFlightSaveCardKeys.add(lockKey);
     setState(() => _isBuildingTrip = true);
+    bool hasSignedInSession = false;
 
     try {
       final authUser = ref.read(authStateProvider).value ??
           ref.read(authRepositoryProvider).currentUser;
       final uid = authUser?.uid.trim() ?? '';
+      hasSignedInSession = uid.isNotEmpty;
       if (uid.isEmpty) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1538,10 +1606,33 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
       }
 
       // ── Standalone Ask AI Flow: create a brand-new Trip Plan ──
-      final firstWithCoords = card.stops.isNotEmpty
-          ? card.stops.firstWhere(
+      final chosenStandaloneStops =
+          (selectedStops != null && selectedStops.isNotEmpty)
+              ? selectedStops
+              : card.stops;
+      AiBudgetSummary? effectiveStandaloneSummary = card.budgetSummary;
+      if (selectedStops != null &&
+          selectedStops.isNotEmpty &&
+          selectedStops.length != card.stops.length &&
+          card.budgetSummary != null) {
+        final subsetRecalc =
+            await ref.read(askAiRepositoryProvider).recalculateBudget(
+                  stops: chosenStandaloneStops,
+                  currentSummary: card.budgetSummary!,
+                  pricingStatus: card.pricingStatus,
+                  budgetIncludesAccommodation:
+                      state.budgetIncludesAccommodation,
+                  budgetIncludesFlights: state.budgetIncludesFlights,
+                );
+        if (subsetRecalc != null) {
+          effectiveStandaloneSummary = subsetRecalc;
+        }
+      }
+
+      final firstWithCoords = chosenStandaloneStops.isNotEmpty
+          ? chosenStandaloneStops.firstWhere(
               (s) => s.lat != 0 || s.lng != 0,
-              orElse: () => card.stops.first,
+              orElse: () => chosenStandaloneStops.first,
             )
           : null;
 
@@ -1553,7 +1644,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
           ? DateTime.tryParse(card.endDate!)
           : null;
 
-      final summary = card.budgetSummary;
+      final summary = effectiveStandaloneSummary;
       final simpleTitle = card.city.trim().isNotEmpty
           ? card.city.trim()
           : (card.country.trim().isNotEmpty
@@ -1568,42 +1659,12 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
               : null);
       final resolvedBaseCurrency =
           card.currency.trim().isNotEmpty ? card.currency.trim().toUpperCase() : 'SGD';
-      final createdTrip = await repo.createTrip(
-        uid: uid,
-        ownerName: ownerName,
-        ownerInitials: ownerInitials,
-        ownerPhotoUrl: ownerPhotoUrl,
-        title: simpleTitle,
-        destinationCity: card.city,
-        destinationCountry: card.country,
-        destinationLat: firstWithCoords?.lat ?? state.destinationLat ?? 0,
-        destinationLng: firstWithCoords?.lng ?? state.destinationLng ?? 0,
-        travelDateMode: (isFlexible || parsedStart == null || parsedEnd == null)
-            ? TravelDateMode.flexibleDuration
-            : TravelDateMode.specificDates,
-        startDate: isFlexible ? null : parsedStart,
-        endDate: isFlexible ? null : parsedEnd,
-        tripDuration: card.tripDuration.clamp(1, 30),
-        preferredTravelPeriod: card.preferredTravelPeriod,
-        groupSize: summary?.groupSize ?? state.groupSize,
-        budgetType: summary?.budgetType ?? state.budgetType,
-        budgetCurrency: resolvedBudgetCurrency,
-        userBudgetMinor: resolvedUserBudgetMinor,
-        createdWithAI: true,
-        baseCurrency: resolvedBaseCurrency,
-        budgetMinor: (resolvedUserBudgetMinor != null &&
-                resolvedUserBudgetMinor > 0 &&
-                (resolvedBudgetCurrency == null ||
-                    resolvedBudgetCurrency == resolvedBaseCurrency))
-            ? resolvedUserBudgetMinor
-            : (card.totalEstimatedBudgetMinor > 0
-                ? card.totalEstimatedBudgetMinor
-                : 0),
-      );
-
+      final effectiveEstimatedDestMinor =
+          summary?.estimatedTotalDestinationMinor ??
+              card.totalEstimatedBudgetMinor;
       final dayCounters = <int, int>{};
       final stopsToCreate = <TripStop>[];
-      for (final draft in card.stops) {
+      for (final draft in chosenStandaloneStops) {
         final safeDay = draft.dayIndex.clamp(0, 60);
         final idxInDay = (dayCounters[safeDay] ?? 0) + 1;
         dayCounters[safeDay] = idxInDay;
@@ -1629,31 +1690,100 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
         );
       }
 
-      if (stopsToCreate.isNotEmpty) {
-        await repo.batchAddStops(createdTrip.id, stopsToCreate);
-      }
+      // Reuse a stable saveOperationId per card so retries & network interruptions
+      // safely resume the exact same save operation without creating duplicate trips.
+      final saveOperationId = _saveOperationIdByCardKey.putIfAbsent(
+        lockKey,
+        () =>
+            '${state.conversationId.isNotEmpty ? state.conversationId : 'conv'}_${lockKey}_${DateTime.now().millisecondsSinceEpoch}',
+      );
+
+      final tripPrefsMap = <String, List<String>>{
+        if (card.travelInterests.isNotEmpty) 'interests': card.travelInterests,
+        if (card.confirmedExperiences.isNotEmpty)
+          'experiences': card.confirmedExperiences,
+        if (card.confirmedAvoidances.isNotEmpty)
+          'avoidances': card.confirmedAvoidances,
+        if (card.confirmedSpecialNeeds.isNotEmpty)
+          'specialNeeds': card.confirmedSpecialNeeds,
+        if (card.confirmedSurprises.isNotEmpty)
+          'surprises': card.confirmedSurprises,
+      };
+
+      final createdTrip = await repo.createTripWithStops(
+        uid: uid,
+        ownerName: ownerName,
+        ownerInitials: ownerInitials,
+        ownerPhotoUrl: ownerPhotoUrl,
+        saveOperationId: saveOperationId,
+        title: simpleTitle,
+        destinationCity: card.city,
+        destinationCountry: card.country,
+        destinationLat: firstWithCoords?.lat ?? state.destinationLat ?? 0,
+        destinationLng: firstWithCoords?.lng ?? state.destinationLng ?? 0,
+        travelDateMode: (isFlexible || parsedStart == null || parsedEnd == null)
+            ? TravelDateMode.flexibleDuration
+            : TravelDateMode.specificDates,
+        startDate: isFlexible ? null : parsedStart,
+        endDate: isFlexible ? null : parsedEnd,
+        tripDuration: card.tripDuration.clamp(1, 30),
+        preferredTravelPeriod: card.preferredTravelPeriod,
+        groupSize: summary?.groupSize ?? state.groupSize,
+        budgetType: summary?.budgetType ?? state.budgetType,
+        budgetCurrency: resolvedBudgetCurrency,
+        userBudgetMinor: resolvedUserBudgetMinor,
+        createdWithAI: true,
+        baseCurrency: resolvedBaseCurrency,
+        budgetMinor: (resolvedUserBudgetMinor != null &&
+                resolvedUserBudgetMinor > 0 &&
+                (resolvedBudgetCurrency == null ||
+                    resolvedBudgetCurrency == resolvedBaseCurrency))
+            ? resolvedUserBudgetMinor
+            : (effectiveEstimatedDestMinor > 0
+                ? effectiveEstimatedDestMinor
+                : 0),
+        stops: stopsToCreate,
+        travelPreferences: tripPrefsMap.isNotEmpty ? tripPrefsMap : null,
+        aiBudgetSummary: summary?.toMap(),
+      );
 
       if (cardKey != null) {
         _savedTripIdByCardKey[cardKey] = createdTrip.id;
       }
+      _saveOperationIdByCardKey.remove(lockKey);
 
       if (!mounted) return;
+      ScaffoldMessenger.of(context).clearSnackBars();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Saved "${createdTrip.title}" to Plans (${stopsToCreate.length} stops)',
+            'Itinerary saved successfully (${stopsToCreate.length} ${stopsToCreate.length == 1 ? 'stop' : 'stops'}).',
+          ),
+          action: SnackBarAction(
+            label: 'View Plan',
+            onPressed: () {
+              if (mounted) context.push('/plan/${createdTrip.id}');
+            },
           ),
         ),
       );
       context.push('/plan/${createdTrip.id}');
     } catch (e, st) {
-      debugPrint('[AskAI] Failed to save itinerary: $e\n$st');
+      if (e is FirebaseException) {
+        debugPrint(
+          '[AskAI] Failed to save itinerary (FirebaseException code=${e.code}, plugin=${e.plugin}, message=${e.message})\n$st',
+        );
+      } else {
+        debugPrint('[AskAI] Failed to save itinerary: $e\n$st');
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             backgroundColor: PlanoraColors.danger,
-            content: Text(_friendlySaveError(e)),
+            content: Text(
+              _friendlySaveError(e, hasSignedInSession: hasSignedInSession),
+            ),
             action: SnackBarAction(
               label: 'Retry',
               textColor: Colors.white,
@@ -1669,6 +1799,7 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
         );
       }
     } finally {
+      _inFlightSaveCardKeys.remove(lockKey);
       if (mounted) setState(() => _isBuildingTrip = false);
     }
   }
@@ -2196,6 +2327,9 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                                     onStreamCompleted: () =>
                                         _markMessageStreamCompleted(msg.id),
                                     isBuildingTrip: _isBuildingTrip,
+                                    savedTripId: _savedTripIdByCardKey[msg.id],
+                                    onViewSavedTrip: (tripId) =>
+                                        context.push('/plan/$tripId'),
                                     isReadOnlyLinkedTrip: isViewerOnLinkedTrip,
                                     addedStopKeys: addedStopKeys,
                                     checkingStopKeys: checkingStopKeys,
@@ -2226,6 +2360,29 @@ class _AskAiScreenState extends ConsumerState<AskAiScreen> {
                                               pendingPrompt.trim(),
                                       },
                                     ),
+                                    onRecalculateSubsetBudget:
+                                        (card, selectedStops) =>
+                                            card.budgetSummary == null
+                                                ? Future.value(null)
+                                                : ref
+                                                    .read(
+                                                      askAiRepositoryProvider,
+                                                    )
+                                                    .recalculateBudget(
+                                                      stops: selectedStops,
+                                                      currentSummary:
+                                                          card.budgetSummary!,
+                                                      pricingStatus:
+                                                          card.pricingStatus,
+                                                      budgetIncludesAccommodation:
+                                                          activeConv
+                                                              .planningState
+                                                              .budgetIncludesAccommodation,
+                                                      budgetIncludesFlights:
+                                                          activeConv
+                                                              .planningState
+                                                              .budgetIncludesFlights,
+                                                    ),
                                     onBuildItinerary: (card, selectedStops) =>
                                         _buildItineraryFromCard(
                                       card,
@@ -3068,6 +3225,8 @@ class _AssistantMessageCard extends StatelessWidget {
     this.onStreamProgress,
     this.onStreamCompleted,
     required this.isBuildingTrip,
+    this.savedTripId,
+    this.onViewSavedTrip,
     this.isReadOnlyLinkedTrip = false,
     this.addedStopKeys = const <String>{},
     this.checkingStopKeys = const <String>{},
@@ -3076,6 +3235,7 @@ class _AssistantMessageCard extends StatelessWidget {
     required this.onRefinePreferences,
     required this.onSetTravelPreferences,
     required this.onContinueWithoutPreferences,
+    this.onRecalculateSubsetBudget,
     required this.onBuildItinerary,
   });
 
@@ -3088,6 +3248,8 @@ class _AssistantMessageCard extends StatelessWidget {
   final VoidCallback? onStreamProgress;
   final VoidCallback? onStreamCompleted;
   final bool isBuildingTrip;
+  final String? savedTripId;
+  final ValueChanged<String>? onViewSavedTrip;
   final bool isReadOnlyLinkedTrip;
   final Set<String> addedStopKeys;
   final Set<String> checkingStopKeys;
@@ -3097,6 +3259,10 @@ class _AssistantMessageCard extends StatelessWidget {
   final VoidCallback onRefinePreferences;
   final ValueChanged<String?> onSetTravelPreferences;
   final ValueChanged<String?> onContinueWithoutPreferences;
+  final Future<AiBudgetSummary?> Function(
+    AiRouteCard card,
+    List<AiStopDraft> selectedStops,
+  )? onRecalculateSubsetBudget;
   final void Function(AiRouteCard card, List<AiStopDraft>? selectedStops)
       onBuildItinerary;
 
@@ -3248,11 +3414,15 @@ class _AssistantMessageCard extends StatelessWidget {
             prefillHint: message.prefillHint,
             profileTaste: profileTaste,
             onConfirm: (selected, tripOverrides) => onStructuredReply(
-              selected.join(', '),
+              formatConfirmedPreferencesReply(
+                interests: selected,
+                tripOverrides: tripOverrides,
+              ),
               {
                 'travelInterests': selected,
                 if (tripOverrides != null)
                   'tripPreferences': tripOverrides.toMap(),
+                'tripPreferencesConfirmed': true,
               },
             ),
           ),
@@ -3455,9 +3625,17 @@ class _AssistantMessageCard extends StatelessWidget {
               linkedTripTitle: planningState.linkedTripTitle,
               applyMode: message.applyMode,
               isBuilding: isBuildingTrip,
+              savedTripId: savedTripId,
+              onViewSavedTrip: onViewSavedTrip,
               isReadOnlyLinkedTrip: isReadOnlyLinkedTrip,
               addedStopKeys: addedStopKeys,
               checkingStopKeys: checkingStopKeys,
+              onRecalculateSubsetBudget: onRecalculateSubsetBudget == null
+                  ? null
+                  : (selectedStops) => onRecalculateSubsetBudget!(
+                        message.routeCard!,
+                        selectedStops,
+                      ),
               onBuild: (selectedStops) =>
                   onBuildItinerary(message.routeCard!, selectedStops),
             ),
@@ -3618,9 +3796,12 @@ class _StructuredRouteCard extends StatefulWidget {
     this.linkedTripTitle,
     this.applyMode = 'NEW_TRIP',
     required this.isBuilding,
+    this.savedTripId,
+    this.onViewSavedTrip,
     this.isReadOnlyLinkedTrip = false,
     this.addedStopKeys = const <String>{},
     this.checkingStopKeys = const <String>{},
+    this.onRecalculateSubsetBudget,
     required this.onBuild,
   });
 
@@ -3628,9 +3809,13 @@ class _StructuredRouteCard extends StatefulWidget {
   final String? linkedTripTitle;
   final String applyMode;
   final bool isBuilding;
+  final String? savedTripId;
+  final ValueChanged<String>? onViewSavedTrip;
   final bool isReadOnlyLinkedTrip;
   final Set<String> addedStopKeys;
   final Set<String> checkingStopKeys;
+  final Future<AiBudgetSummary?> Function(List<AiStopDraft> selectedStops)?
+      onRecalculateSubsetBudget;
   final ValueChanged<List<AiStopDraft>?> onBuild;
 
   @override
@@ -3641,12 +3826,43 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
   static const int _initialStopPreviewCount = 10;
   bool _showAllStops = false;
   final Set<int> _selectedIndices = <int>{};
+  AiBudgetSummary? _subsetBudgetSummary;
+  int _subsetRecalcSeq = 0;
 
   bool get _isLinkedSelectionMode =>
       widget.linkedTripTitle != null && !widget.isReadOnlyLinkedTrip;
 
   bool _isStopAdded(AiStopDraft stop) =>
       widget.addedStopKeys.contains(stop.title.trim().toLowerCase());
+
+  void _triggerSubsetBudgetRecalc() {
+    if (!_isLinkedSelectionMode ||
+        widget.card.budgetSummary == null ||
+        widget.onRecalculateSubsetBudget == null) {
+      return;
+    }
+    final active = <int>[
+      for (final i in _selectedIndices)
+        if (i >= 0 &&
+            i < widget.card.stops.length &&
+            !_isStopAdded(widget.card.stops[i]))
+          i,
+    ]..sort();
+    if (active.isEmpty) {
+      if (_subsetBudgetSummary != null) {
+        setState(() => _subsetBudgetSummary = null);
+      }
+      return;
+    }
+    final chosen = [for (final i in active) widget.card.stops[i]];
+    final seq = ++_subsetRecalcSeq;
+    unawaited(
+      widget.onRecalculateSubsetBudget!(chosen).then((recalc) {
+        if (!mounted || seq != _subsetRecalcSeq || recalc == null) return;
+        setState(() => _subsetBudgetSummary = recalc);
+      }),
+    );
+  }
 
   void _toggleIndex(int index) {
     setState(() {
@@ -3656,6 +3872,7 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
         _selectedIndices.add(index);
       }
     });
+    _triggerSubsetBudgetRecalc();
   }
 
   @override
@@ -3697,6 +3914,16 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
               const SizedBox(height: 3),
               Text(card.title, style: PlanoraTypography.headlineMedium),
             ],
+          ),
+
+          const SizedBox(height: 10),
+          TripOverviewBudgetCard(
+            card: (_isLinkedSelectionMode &&
+                    selectedCount > 0 &&
+                    _subsetBudgetSummary != null)
+                ? card.copyWith(budgetSummary: _subsetBudgetSummary)
+                : card,
+            isCheckingPrices: widget.checkingStopKeys.isNotEmpty,
           ),
 
           if (card.highlights.isNotEmpty) ...[
@@ -3820,10 +4047,13 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                                 selectableIndices.isEmpty ||
                                 allSelectableSelected)
                             ? null
-                            : () => setState(
+                            : () {
+                                setState(
                                   () => _selectedIndices
                                       .addAll(selectableIndices),
-                                ),
+                                );
+                                _triggerSubsetBudgetRecalc();
+                              },
                         child: const Text('Select All'),
                       ),
                       TextButton(
@@ -3840,11 +4070,30 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                         onPressed:
                             (widget.isBuilding || selectedCount == 0)
                                 ? null
-                                : () => setState(_selectedIndices.clear),
+                                : () {
+                                    setState(() {
+                                      _selectedIndices.clear();
+                                      _subsetBudgetSummary = null;
+                                    });
+                                  },
                         child: const Text('Deselect All'),
                       ),
                     ],
                   ),
+                  if (selectedCount > 0 && _subsetBudgetSummary != null)
+                    Container(
+                      key: const ValueKey('ai-route-selected-estimate'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Selected $selectedCount ${selectedCount == 1 ? 'activity' : 'activities'} est.: ${_subsetBudgetSummary!.formattedEstimatedExpenditure}',
+                        style: PlanoraTypography.monoTag.copyWith(
+                          fontSize: 11,
+                          color: PlanoraColors.accentInk,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -3911,9 +4160,14 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                                         CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        stop.dayIndex == 0
-                                            ? 'UNSCHEDULED · ${stop.category.toUpperCase()}'
-                                            : 'DAY ${stop.dayIndex} · ${stop.startTime} · ${stop.category.toUpperCase()}',
+                                        () {
+                                          final dur = stop.effectiveDurationMin;
+                                          final durTag =
+                                              dur != null ? ' · $dur min' : '';
+                                          return stop.dayIndex == 0
+                                              ? 'UNSCHEDULED · ${stop.category.toUpperCase()}'
+                                              : 'DAY ${stop.dayIndex} · ${stop.startTime}$durTag · ${stop.category.toUpperCase()}';
+                                        }(),
                                         style: PlanoraTypography.monoTag
                                             .copyWith(
                                           color: PlanoraColors.inkSecondary,
@@ -3924,6 +4178,36 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                                         stop.title,
                                         style: PlanoraTypography.titleSmall,
                                       ),
+                                      if (stop.address.trim().isNotEmpty) ...[
+                                        const SizedBox(height: 2),
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            const Padding(
+                                              padding: EdgeInsets.only(top: 2),
+                                              child: Icon(
+                                                LucideIcons.mapPin,
+                                                size: 11,
+                                                color: PlanoraColors.inkMuted,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Expanded(
+                                              child: Text(
+                                                stop.address.trim(),
+                                                softWrap: true,
+                                                style: PlanoraTypography
+                                                    .bodySmall
+                                                    .copyWith(
+                                                  fontSize: 11,
+                                                  color: PlanoraColors.inkMuted,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -3945,11 +4229,21 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                             ),
                             if (stop.note.isNotEmpty) ...[
                               const SizedBox(height: 3),
+                              _ExpandableStopNote(
+                                key: ValueKey('ai-stop-note-$i'),
+                                text: stop.note,
+                              ),
+                            ],
+                            if (stop.openingHoursNote != null &&
+                                stop.openingHoursNote!.trim().isNotEmpty) ...[
+                              const SizedBox(height: 2),
                               Text(
-                                stop.note,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: PlanoraTypography.bodySmall,
+                                stop.openingHoursNote!.trim(),
+                                softWrap: true,
+                                style: PlanoraTypography.bodySmall.copyWith(
+                                  fontSize: 10.5,
+                                  color: PlanoraColors.inkMuted,
+                                ),
                               ),
                             ],
                             if (stop.pricing != null ||
@@ -3963,7 +4257,15 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                                 isLoading: stop.pricing == null &&
                                     widget.checkingStopKeys
                                         .contains('stop-$i'),
+                                showStatusTag: true,
                                 compact: true,
+                              ),
+                            ],
+                            if (stop.transitToNext != null) ...[
+                              const SizedBox(height: 5),
+                              _StopTransitLegRow(
+                                transit: stop.transitToNext!,
+                                budgetSummary: card.budgetSummary,
                               ),
                             ],
                           ],
@@ -4066,12 +4368,36 @@ class _StructuredRouteCardState extends State<_StructuredRouteCard> {
                       widget.onBuild(chosen);
                     },
             )
+          else if (widget.savedTripId != null &&
+              widget.savedTripId!.isNotEmpty)
+            Row(
+              key: const ValueKey('ai-route-saved-row'),
+              children: [
+                const Expanded(
+                  child: PlanoraStatusTag(
+                    label: 'Saved to Plans',
+                    tone: PlanoraTagTone.sage,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                PlanoraButton(
+                  key: const ValueKey('ai-route-view-plan-btn'),
+                  label: 'View Plan',
+                  icon: LucideIcons.arrowRight,
+                  variant: PlanoraButtonVariant.accent,
+                  compact: true,
+                  onPressed: widget.onViewSavedTrip == null
+                      ? null
+                      : () => widget.onViewSavedTrip!(widget.savedTripId!),
+                ),
+              ],
+            )
           else
             PlanoraButton(
               key: const ValueKey('ai-route-apply-btn'),
               label: 'Save to Plans (${card.stops.length} Stops)',
-              loadingLabel: 'Saving to Plans...',
-              successLabel: 'Saved!',
+              loadingLabel: 'Saving itinerary...',
+              successLabel: 'Saved to Plans',
               icon: LucideIcons.route,
               variant: PlanoraButtonVariant.accent,
               fullWidth: true,
@@ -4496,6 +4822,170 @@ class _SwipeableConversationCardState
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Non-truncating description block for Ask AI stop cards with clean
+/// Read more / Show less toggling for very long descriptions so important
+/// reservation, allergy, or location details are never hidden behind ellipses.
+class _ExpandableStopNote extends StatefulWidget {
+  const _ExpandableStopNote({super.key, required this.text});
+
+  final String text;
+
+  @override
+  State<_ExpandableStopNote> createState() => _ExpandableStopNoteState();
+}
+
+class _ExpandableStopNoteState extends State<_ExpandableStopNote> {
+  static const int _collapseThresholdChars = 180;
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final trimmed = widget.text.trim();
+    final needsToggle = trimmed.length > _collapseThresholdChars;
+
+    if (!needsToggle || _expanded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            trimmed,
+            softWrap: true,
+            style: PlanoraTypography.bodySmall,
+          ),
+          if (needsToggle)
+            InkWell(
+              onTap: () => setState(() => _expanded = false),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  'Show less',
+                  style: PlanoraTypography.labelLarge.copyWith(
+                    fontSize: 11,
+                    color: PlanoraColors.accentInk,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    final preview = '${trimmed.substring(0, _collapseThresholdChars).trimRight()}...';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          preview,
+          softWrap: true,
+          style: PlanoraTypography.bodySmall,
+        ),
+        InkWell(
+          onTap: () => setState(() => _expanded = true),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              'Read more',
+              style: PlanoraTypography.labelLarge.copyWith(
+                fontSize: 11,
+                color: PlanoraColors.accentInk,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Route-based transit indicator between consecutive itinerary stops showing
+/// mode, distance, travel time, transparent cost status, and selection reason.
+class _StopTransitLegRow extends StatelessWidget {
+  const _StopTransitLegRow({
+    required this.transit,
+    this.budgetSummary,
+  });
+
+  final TransitInfo transit;
+  final AiBudgetSummary? budgetSummary;
+
+  @override
+  Widget build(BuildContext context) {
+    final isWalk = transit.mode == 'walk';
+    final icon = transit.mode == 'drive'
+        ? LucideIcons.car
+        : transit.mode == 'transit'
+            ? LucideIcons.trainFront
+            : LucideIcons.footprints;
+
+    String costTag = '';
+    if (isWalk || transit.pricingStatus == 'FREE') {
+      costTag = 'Free';
+    } else if (transit.pricingStatus == 'UNAVAILABLE' ||
+        transit.estimatedCostMinUserMinor == null) {
+      costTag = 'Fare unavailable';
+    } else if (budgetSummary != null) {
+      costTag = budgetSummary!.formatMinorRange(
+        transit.estimatedCostMinUserMinor!,
+        transit.estimatedCostMaxUserMinor ?? transit.estimatedCostMinUserMinor!,
+      );
+    }
+
+    final primaryLabel =
+        '${transit.effectiveModeLabel} · ${transit.durationMin} min (${transit.formattedDistance}) to next stop';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Icon(
+                icon,
+                size: 11,
+                color: isWalk
+                    ? PlanoraColors.inkMuted
+                    : PlanoraColors.accentInk,
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                costTag.isNotEmpty ? '$primaryLabel · $costTag' : primaryLabel,
+                softWrap: true,
+                style: PlanoraTypography.bodySmall.copyWith(
+                  fontSize: 10.5,
+                  color: isWalk
+                      ? PlanoraColors.inkMuted
+                      : PlanoraColors.accentInk,
+                  fontWeight: isWalk ? FontWeight.w400 : FontWeight.w500,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (!isWalk &&
+            transit.reason != null &&
+            transit.reason!.trim().isNotEmpty) ...[
+          const SizedBox(height: 1),
+          Padding(
+            padding: const EdgeInsets.only(left: 15),
+            child: Text(
+              transit.reason!.trim(),
+              softWrap: true,
+              style: PlanoraTypography.bodySmall.copyWith(
+                fontSize: 10,
+                color: PlanoraColors.inkMuted,
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

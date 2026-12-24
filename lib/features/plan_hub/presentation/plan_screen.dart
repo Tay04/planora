@@ -33,6 +33,117 @@ class PlanScreen extends ConsumerStatefulWidget {
 class _PlanScreenState extends ConsumerState<PlanScreen> {
   TripStatus? _statusFilter;
   String? _openSwipeTripId;
+  bool _dismissedEmptyAiCleanupBanner = false;
+  bool _isCleaningEmptyAiTrips = false;
+
+  /// Identifies duplicate 0-stop AI trips owned by [uid] that resulted from an
+  /// earlier failed AI Save (requires 2+ identical empty AI trips with matching
+  /// title, city, and dates — NEVER flags manually created blank trips or a
+  /// single intentional empty trip).
+  List<Trip> _findDuplicateEmptyAiTrips(List<Trip> trips, String uid) {
+    if (uid.isEmpty) return const [];
+    final buckets = <String, List<Trip>>{};
+    for (final t in trips) {
+      if (!t.createdWithAI ||
+          t.stopCount > 0 ||
+          t.createdBy != uid ||
+          t.status == TripStatus.trashed) {
+        continue;
+      }
+      final key =
+          '${t.title.trim().toLowerCase()}|${t.destination.city.trim().toLowerCase()}|${t.startDate?.toIso8601String() ?? ''}|${t.endDate?.toIso8601String() ?? ''}|${t.totalDays}';
+      buckets.putIfAbsent(key, () => <Trip>[]).add(t);
+    }
+    final duplicates = <Trip>[];
+    for (final group in buckets.values) {
+      if (group.length >= 2) {
+        duplicates.addAll(group);
+      }
+    }
+    return duplicates;
+  }
+
+  Future<void> _confirmCleanupDuplicateEmptyAiTrips(
+    List<Trip> candidates,
+    String currentUid,
+  ) async {
+    if (candidates.isEmpty || _isCleaningEmptyAiTrips) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: PlanoraColors.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: PlanoraRadii.cardBorder,
+        ),
+        title: Text(
+          'Clean up incomplete empty AI trips?',
+          style: PlanoraTypography.headlineMedium,
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'The following ${candidates.length} duplicate empty AI trips (0 places) appear to be left over from an earlier interrupted save. Moving them to Plan Trash lets you restore them later if needed.',
+              style: PlanoraTypography.bodySmall,
+            ),
+            const SizedBox(height: 10),
+            for (final t in candidates.take(6))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  '• ${t.title} (${t.formattedDateRange} · 0 places)',
+                  style: PlanoraTypography.labelLarge.copyWith(fontSize: 12),
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          PlanoraButton(
+            label: 'Cancel',
+            variant: PlanoraButtonVariant.ghost,
+            compact: true,
+            onPressed: () => Navigator.of(ctx).pop(false),
+          ),
+          PlanoraButton(
+            key: const ValueKey('confirm-clean-empty-ai-trips-btn'),
+            label: 'Move to Plan Trash',
+            hasError: true,
+            compact: true,
+            onPressed: () => Navigator.of(ctx).pop(true),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _isCleaningEmptyAiTrips = true);
+    try {
+      final repo = ref.read(tripRepositoryProvider);
+      for (final trip in candidates) {
+        await repo.moveTripToTrash(trip.id, ownerUid: currentUid);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Moved ${candidates.length} incomplete AI trips to Plan Trash.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: PlanoraColors.danger,
+            content: Text('Unable to move trips to trash: $e'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isCleaningEmptyAiTrips = false);
+    }
+  }
 
   void _openCreateTripDialog() {
     _closeOpenSwipe();
@@ -389,6 +500,109 @@ class _PlanScreenState extends ConsumerState<PlanScreen> {
                                   ),
                                 ),
                                 const SizedBox(height: PlanoraSpacing.sm),
+
+                                Builder(
+                                  builder: (context) {
+                                    final duplicateEmptyAi =
+                                        _dismissedEmptyAiCleanupBanner
+                                            ? const <Trip>[]
+                                            : _findDuplicateEmptyAiTrips(
+                                                trips,
+                                                currentUid ?? '',
+                                              );
+                                    if (duplicateEmptyAi.isEmpty) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return Padding(
+                                      padding: const EdgeInsets.only(
+                                        bottom: PlanoraSpacing.sm,
+                                      ),
+                                      child: PlanoraCard(
+                                        key: const ValueKey(
+                                          'empty-ai-trips-cleanup-banner',
+                                        ),
+                                        backgroundColor:
+                                            PlanoraColors.ochreSoft,
+                                        borderColor: PlanoraColors.ochre
+                                            .withValues(alpha: 0.35),
+                                        padding: const EdgeInsets.all(12),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                const Padding(
+                                                  padding:
+                                                      EdgeInsets.only(top: 2),
+                                                  child: Icon(
+                                                    LucideIcons.triangleAlert,
+                                                    size: 15,
+                                                    color:
+                                                        PlanoraColors.ochreInk,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Expanded(
+                                                  child: Text(
+                                                    'Found ${duplicateEmptyAi.length} duplicate empty AI trips (0 places) from an earlier interrupted save.',
+                                                    style: PlanoraTypography
+                                                        .bodySmall
+                                                        .copyWith(
+                                                      color: PlanoraColors
+                                                          .ochreInk,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 8),
+                                            Wrap(
+                                              spacing: 8,
+                                              runSpacing: 6,
+                                              children: [
+                                                PlanoraButton(
+                                                  key: const ValueKey(
+                                                    'review-clean-empty-ai-trips-btn',
+                                                  ),
+                                                  label: 'Review & Clean Up',
+                                                  variant: PlanoraButtonVariant
+                                                      .secondary,
+                                                  compact: true,
+                                                  isLoading:
+                                                      _isCleaningEmptyAiTrips,
+                                                  onPressed:
+                                                      _isCleaningEmptyAiTrips
+                                                          ? null
+                                                          : () =>
+                                                              _confirmCleanupDuplicateEmptyAiTrips(
+                                                                duplicateEmptyAi,
+                                                                currentUid ?? '',
+                                                              ),
+                                                ),
+                                                PlanoraButton(
+                                                  label: 'Keep Trips',
+                                                  variant: PlanoraButtonVariant
+                                                      .ghost,
+                                                  compact: true,
+                                                  onPressed: () => setState(
+                                                    () =>
+                                                        _dismissedEmptyAiCleanupBanner =
+                                                            true,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
 
                                 if (filteredTrips.isEmpty)
                                   PlanoraCard(

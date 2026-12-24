@@ -220,6 +220,17 @@ class _ScriptedAskAiRepository implements AskAiRepository {
     required List<Map<String, dynamic>> places,
     CancelToken? cancelToken,
   }) async* {}
+
+  @override
+  Future<AiBudgetSummary?> recalculateBudget({
+    required List<AiStopDraft> stops,
+    required AiBudgetSummary currentSummary,
+    String pricingStatus = 'COMPLETE',
+    bool? budgetIncludesAccommodation,
+    bool? budgetIncludesFlights,
+    CancelToken? cancelToken,
+  }) async =>
+      null;
 }
 
 void main() {

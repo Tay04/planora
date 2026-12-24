@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { AppError } from '../middleware/errorHandler.js';
 import type { AuthenticatedRequest } from '../middleware/verifyFirebaseToken.js';
 import { RequestCancelledError } from '../services/ai/gemini.js';
@@ -14,6 +15,9 @@ import {
 import {
   aiChatRequestSchema,
   aiGeneratePlanRequestSchema,
+  aiRouteStopSchema,
+  budgetTypeSchema,
+  travelTasteSchema,
 } from '../services/ai/schemas.js';
 import type { PriceResearchService } from '../services/pricing/price-research.js';
 import { researchPricingRequestSchema } from '../services/pricing/pricing-schema.js';
@@ -329,6 +333,60 @@ export function createAiRouter(
       next(err);
     }
   });
+
+  /**
+   * POST /api/v1/ai/recalculate-budget
+   * Authoritative deterministic backend budget recalculation after live DeepSeek
+   * pricing resolves or when the user selects only a subset of AI activities.
+   */
+  const recalculateBudgetRequestSchema = z.object({
+    stops: z.array(aiRouteStopSchema).max(180),
+    userBudgetAmount: z.number().positive(),
+    userBudgetCurrency: z.string().trim().min(3).max(4),
+    destinationCurrency: z.string().trim().min(3).max(4),
+    budgetType: budgetTypeSchema.default('TOTAL_GROUP'),
+    groupSize: z.number().int().min(1).max(50).default(1),
+    adultsCount: z.number().int().min(0).max(50).nullable().optional(),
+    childrenCount: z.number().int().min(0).max(50).nullable().optional(),
+    budgetIncludesAccommodation: z.boolean().nullable().optional(),
+    budgetIncludesFlights: z.boolean().nullable().optional(),
+    pricingStatus: z.enum(['PENDING', 'COMPLETE']).optional().default('COMPLETE'),
+    optimizationApplied: z.boolean().optional().default(false),
+    optimizationNote: z.string().max(400).nullable().optional(),
+    recomputeRoutes: z.boolean().optional().default(false),
+    weatherNotice: z.string().max(320).nullable().optional(),
+    travelTaste: travelTasteSchema.optional(),
+    additionalPreferences: z.array(z.string().max(60)).max(12).optional(),
+  });
+
+  router.post(
+    '/ai/recalculate-budget',
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const parsed = recalculateBudgetRequestSchema.safeParse(req.body);
+        if (!parsed.success) {
+          throw new AppError(
+            400,
+            'INVALID_BUDGET_RECALC_REQUEST',
+            parsed.error.issues[0]?.message ??
+              'Invalid budget recalculation payload.',
+          );
+        }
+        const recalculated = await orchestrator.recalculateBudgetWithRoutes(
+          parsed.data,
+        );
+        res.status(200).json({
+          ok: true,
+          data: {
+            budgetSummary: recalculated.budgetSummary,
+            stops: recalculated.stops,
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   /**
    * POST /api/v1/pricing/research

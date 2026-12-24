@@ -164,6 +164,83 @@ abstract final class PlanoraAssets {
     return icInterests;
   }
 
+  /// Maps ANY Travel Preferences option (Companions, Travel Experiences/Interests,
+  /// Surprises, Avoidances & Pacing, Dietary & Accessibility) to its exact
+  /// existing Planora asset so Profile and Ask AI stay 100% visually consistent.
+  static String preferenceAsset(String option) {
+    final key = option.trim().toLowerCase();
+    // Companions
+    if (key == 'solo') return travelPreSolo;
+    if (key.contains('partner') || key.contains('couple')) {
+      return travelPrePartnerCouple;
+    }
+    if (key == 'friends' || key.contains('solo & friends')) return icTravelers;
+    if (key.contains('family') || key.contains('kid')) return mascotFriends;
+
+    // Travel Experiences & Core Interests
+    if (key.contains('cafe') || key.contains('slow living')) {
+      return travelPreCafesSlowLiving;
+    }
+    if (key.contains('local chef')) return expenseFood;
+    if (key.contains('food') || key.contains('dining')) return interestFood;
+    if (key.contains('heritage') || key.contains('culture')) {
+      return interestCulture;
+    }
+    if (key.contains('nature') || key.contains('hik') || key.contains('adventure')) {
+      return interestAdventure;
+    }
+    if (key.contains('nightlife') || key.contains('night')) {
+      return interestNightlife;
+    }
+    if (key.contains('shopping') || key.contains('craft')) {
+      return expenseShopping;
+    }
+    if (key.contains('wellness') ||
+        key.contains('beach') ||
+        key.contains('relax')) {
+      return interestRelaxation;
+    }
+
+    // Surprises & Extras
+    if (key.contains('hidden') || key.contains('gem')) return decoCompass;
+    if (key.contains('sunrise') || key.contains('off-peak')) {
+      return travelPreOffPeakSunrise;
+    }
+    if (key.contains('pop-up') || key.contains('festival')) return decoSparkles;
+    if (key.contains('scenic') || key.contains('detour')) return icRoute;
+
+    // Avoidances & Pacing
+    if (key.contains('overcrowded') || key.contains('schedule')) {
+      return icCalendar;
+    }
+    if (key.contains('early') || key.contains('6 am')) {
+      return travelPreEarlyStarts;
+    }
+    if (key.contains('queue')) return travelPreLongQueue;
+    if (key.contains('heavy walking') || key.contains('15k')) {
+      return travelPreHeavyWalking;
+    }
+    if (key.contains('overpriced') || key.contains('tourist trap')) {
+      return icBudget;
+    }
+
+    // Dietary & Accessibility
+    if (key.contains('halal')) return travelPreHalalFriendly;
+    if (key.contains('vegetarian') || key.contains('vegan')) {
+      return travelPreVegetarianVegan;
+    }
+    if (key.contains('pork') || key.contains('lard')) {
+      return travelPreNoPorkNoLard;
+    }
+    if (key.contains('wheelchair')) return travelPreWheelchairAccessible;
+    if (key.contains('stroller')) return travelPreStrollerFriendly;
+    if (key.contains('nut') || key.contains('shellfish') || key.contains('allergy')) {
+      return travelPreNutShellfishAllergy;
+    }
+
+    return interestAsset(option);
+  }
+
   /// Maps an itinerary stop category to a matching Planora PNG asset.
   static String stopCategoryAsset(String category) {
     final key = category.trim().toLowerCase();

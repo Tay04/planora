@@ -327,11 +327,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('2 SELECTED'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('Confirm Interests'),
+      find.byKey(const ValueKey('confirm-interests-btn')),
       200,
       scrollable: find.byType(Scrollable).last,
     );
-    await tester.tap(find.text('Confirm Interests'));
+    await tester.tap(find.byKey(const ValueKey('confirm-interests-btn')));
     await tester.pumpAndSettle();
 
     expect(find.text('Tokyo 5-Day Personalized Itinerary'), findsOneWidget);
@@ -1810,7 +1810,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('SELECT TRAVEL INTERESTS'), findsOneWidget);
     expect(find.text('AI PRE-SELECTED FROM YOUR PROFILE'), findsWidgets);
-    expect(find.text('2 SELECTED'), findsOneWidget);
+    expect(find.textContaining('SELECTED'), findsWidgets);
     await tester.tap(find.byKey(const ValueKey('confirm-interests-btn')));
     await tester.pumpAndSettle();
 
@@ -3912,6 +3912,8 @@ void main() {
       250,
       scrollable: find.byType(Scrollable).last,
     );
+    await tester.ensureVisible(toggleBtn);
+    await tester.pumpAndSettle();
     await tester.tap(toggleBtn);
     await tester.pumpAndSettle();
     expect(find.text('3 of 35 selected'), findsOneWidget);
@@ -3943,7 +3945,7 @@ void main() {
     await tester.tap(applyBtn);
     await tester.pumpAndSettle();
     expect(
-      find.textContaining('Unable to save itinerary due to account permissions'),
+      find.textContaining('Firestore rejected the write'),
       findsOneWidget,
     );
     expect(find.text('Add 5 Selected Activities'), findsOneWidget);

@@ -21,6 +21,16 @@ const List<String> kProfileCompanionOptions = [
   'Family with Kids',
 ];
 
+const List<String> kProfileInterestOptions = [
+  'Local Food',
+  'Heritage Walks',
+  'Nature & Hiking',
+  'Cafes & Slow Living',
+  'Nightlife & Markets',
+  'Shopping & Craft',
+  'Wellness & Beaches',
+];
+
 const List<String> kProfileSurpriseOptions = [
   'Hidden Neighborhood Gems',
   'Local Chef Recommendations',
@@ -555,6 +565,12 @@ class _AskAiGroupSizeSelectorCardState
               final isFromProfile = _profileCompanions.contains(label);
               return ChoiceChip(
                 key: ValueKey('companion-chip-$label'),
+                avatar: Image.asset(
+                  PlanoraAssets.preferenceAsset(label),
+                  width: 18,
+                  height: 18,
+                  fit: BoxFit.contain,
+                ),
                 label: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -781,12 +797,54 @@ class AskAiTravelInterestsCard extends StatefulWidget {
       _AskAiTravelInterestsCardState();
 }
 
+/// Formats a clean, unambiguous User Reply Bubble string summarizing ALL
+/// confirmed trip preferences (Travel Interests, Travel Preferences, Avoidances,
+/// Dietary & Accessibility, and Surprises & Extras) while omitting empty groups.
+String formatConfirmedPreferencesReply({
+  required List<String> interests,
+  TravelTaste? tripOverrides,
+}) {
+  final lines = <String>[];
+  if (interests.isNotEmpty) {
+    lines.add('Travel Interests: ${interests.join(', ')}');
+  }
+  if (tripOverrides != null) {
+    final specificPrefs = tripOverrides.interests
+        .where(
+          (item) => !interests.any(
+            (cat) => cat.toLowerCase() == item.toLowerCase(),
+          ),
+        )
+        .toList();
+    if (specificPrefs.isNotEmpty) {
+      lines.add('Travel Preferences: ${specificPrefs.join(', ')}');
+    }
+    if (tripOverrides.avoidances.isNotEmpty) {
+      lines.add('Avoid: ${tripOverrides.avoidances.join(', ')}');
+    }
+    if (tripOverrides.specialNeeds.isNotEmpty) {
+      lines.add(
+        'Dietary & Accessibility: ${tripOverrides.specialNeeds.join(', ')}',
+      );
+    }
+    if (tripOverrides.surprises.isNotEmpty) {
+      lines.add('Extras: ${tripOverrides.surprises.join(', ')}');
+    }
+  }
+  if (lines.isEmpty) {
+    return interests.join(', ');
+  }
+  return lines.join('\n');
+}
+
 class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
   late Set<String> _selected;
+  late Set<String> _experiences;
   late Set<String> _surprises;
   late Set<String> _avoidances;
   late Set<String> _specialNeeds;
   late Set<String> _origInterests;
+  late Set<String> _origExperiences;
   late Set<String> _origSurprises;
   late Set<String> _origAvoidances;
   late Set<String> _origSpecialNeeds;
@@ -800,6 +858,11 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
     final profile = widget.profileTaste;
 
     // ALWAYS prefer the live Profile Travel Preferences over older message hints
+    final suggestedExperiences = profile != null
+        ? profile.interests
+            .where((e) => kProfileInterestOptions.contains(e))
+            .toList()
+        : const <String>[];
     final suggestedInterests = profile != null
         ? mapProfileInterestsToCategories(profile.interests)
         : (hint?.suggestedInterests ?? const <String>[]);
@@ -811,6 +874,7 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
         profile != null ? profile.specialNeeds : (hint?.suggestedSpecialNeeds ?? const <String>[]);
 
     _origInterests = Set<String>.from(suggestedInterests);
+    _origExperiences = Set<String>.from(suggestedExperiences);
     _origSurprises = Set<String>.from(suggestedSurprises);
     _origAvoidances = Set<String>.from(suggestedAvoidances);
     _origSpecialNeeds = Set<String>.from(suggestedNeeds);
@@ -821,22 +885,26 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
       } else {
         _selected = Set<String>.from(suggestedInterests);
       }
+      _experiences = Set<String>.from(suggestedExperiences);
       _surprises = Set<String>.from(suggestedSurprises);
       _avoidances = Set<String>.from(suggestedAvoidances);
       _specialNeeds = Set<String>.from(suggestedNeeds);
     }
 
     _hasActualPrefill = _origInterests.isNotEmpty ||
+        _origExperiences.isNotEmpty ||
         _origSurprises.isNotEmpty ||
         _origAvoidances.isNotEmpty ||
         _origSpecialNeeds.isNotEmpty;
 
     if (_hasActualPrefill) {
       final parts = <String>[
-        if (profile != null && profile.interests.isNotEmpty)
-          profile.interests.take(3).join(', ')
+        if (_origExperiences.isNotEmpty)
+          _origExperiences.take(3).join(', ')
         else if (_origInterests.isNotEmpty)
           _origInterests.join(', '),
+        if (_origAvoidances.isNotEmpty)
+          'avoiding ${_origAvoidances.take(2).join(', ')}',
         if (_origSpecialNeeds.isNotEmpty) _origSpecialNeeds.take(2).join(', '),
       ];
       _prefillReason = parts.isNotEmpty
@@ -846,8 +914,10 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
       _prefillReason = '';
     }
 
-    _showExtraPrefs =
-        _surprises.isNotEmpty || _avoidances.isNotEmpty || _specialNeeds.isNotEmpty;
+    _showExtraPrefs = _experiences.isNotEmpty ||
+        _surprises.isNotEmpty ||
+        _avoidances.isNotEmpty ||
+        _specialNeeds.isNotEmpty;
   }
 
   @override
@@ -869,6 +939,7 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
   bool get _isModifiedFromPrefill {
     if (!_hasActualPrefill) return false;
     return !_setEquals(_selected, _origInterests) ||
+        !_setEquals(_experiences, _origExperiences) ||
         !_setEquals(_surprises, _origSurprises) ||
         !_setEquals(_avoidances, _origAvoidances) ||
         !_setEquals(_specialNeeds, _origSpecialNeeds);
@@ -876,6 +947,13 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
 
   bool _setEquals(Set<String> a, Set<String> b) =>
       a.length == b.length && a.containsAll(b);
+
+  int get _totalSelectedCount =>
+      _selected.length +
+      _experiences.length +
+      _avoidances.length +
+      _specialNeeds.length +
+      _surprises.length;
 
   @override
   Widget build(BuildContext context) {
@@ -895,13 +973,19 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
         children: [
           Row(
             children: [
-              Text('SELECT TRAVEL INTERESTS', style: PlanoraTypography.monoKicker),
-              const Spacer(),
-              if (_selected.isNotEmpty)
+              Expanded(
+                child: Text(
+                  'SELECT TRAVEL INTERESTS',
+                  style: PlanoraTypography.monoKicker,
+                ),
+              ),
+              if (_totalSelectedCount > 0) ...[
+                const SizedBox(width: 8),
                 PlanoraStatusTag(
-                  label: '${_selected.length} SELECTED',
+                  label: '$_totalSelectedCount SELECTED',
                   tone: PlanoraTagTone.sage,
                 ),
+              ],
             ],
           ),
           if (_hasActualPrefill) ...[
@@ -920,7 +1004,7 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
               final isAiPick = _origInterests.contains(cat);
               return FilterChip(
                 avatar: Image.asset(
-                  PlanoraAssets.interestAsset(cat),
+                  PlanoraAssets.preferenceAsset(cat),
                   width: 20,
                   height: 20,
                   fit: BoxFit.contain,
@@ -951,7 +1035,7 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
             }).toList(),
           ),
 
-          // Trip-specific pacing/dietary overrides mapped directly from Profile Travel Preferences
+          // Trip-specific experiences, avoidances, dietary, accessibility & surprises mapped directly from Profile Travel Preferences
           const SizedBox(height: 10),
           InkWell(
             borderRadius: PlanoraRadii.smBorder,
@@ -968,11 +1052,13 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
                     color: PlanoraColors.accentInk,
                   ),
                   const SizedBox(width: 4),
-                  Text(
-                    'Trip Pacing, Dietary & Accessibility',
-                    style: PlanoraTypography.labelLarge.copyWith(
-                      fontSize: 12,
-                      color: PlanoraColors.accentInk,
+                  Expanded(
+                    child: Text(
+                      'Travel Preferences, Pacing, Dietary & Accessibility',
+                      style: PlanoraTypography.labelLarge.copyWith(
+                        fontSize: 12,
+                        color: PlanoraColors.accentInk,
+                      ),
                     ),
                   ),
                 ],
@@ -982,7 +1068,23 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
           if (_showExtraPrefs) ...[
             const SizedBox(height: 6),
             _PreferenceChipGroup(
-              title: 'AVOIDANCES & PACING',
+              title: 'TRAVEL EXPERIENCES',
+              options: kProfileInterestOptions,
+              selected: _experiences,
+              onToggle: (v) => setState(() {
+                _userHasEdited = true;
+                if (!_experiences.remove(v)) {
+                  _experiences.add(v);
+                  // Keep broad category aligned when adding a specific experience
+                  for (final mapped in mapProfileInterestsToCategories([v])) {
+                    _selected.add(mapped);
+                  }
+                }
+              }),
+            ),
+            const SizedBox(height: 8),
+            _PreferenceChipGroup(
+              title: 'AVOIDANCES & PACING (THINGS TO AVOID)',
               options: kProfileAvoidanceOptions,
               selected: _avoidances,
               onToggle: (v) => setState(() {
@@ -1015,25 +1117,36 @@ class _AskAiTravelInterestsCardState extends State<AskAiTravelInterestsCard> {
           const SizedBox(height: 12),
           PlanoraButton(
             key: const ValueKey('confirm-interests-btn'),
-            label: 'Confirm Interests',
+            label: 'Confirm Preferences',
             icon: LucideIcons.check,
             variant: PlanoraButtonVariant.accent,
             compact: true,
-            onPressed: _selected.isEmpty
+            onPressed: _selected.isEmpty && _experiences.isEmpty
                 ? null
                 : () {
+                    final effectiveCats = _selected.isNotEmpty
+                        ? _selected.toList()
+                        : mapProfileInterestsToCategories(_experiences.toList());
+                    final combinedInterests = <String>[
+                      ..._experiences,
+                      for (final c in effectiveCats)
+                        if (!_experiences.contains(c)) c,
+                    ];
                     final overrides = TravelTaste(
                       companions: profileCompanions.isNotEmpty
                           ? profileCompanions
                           : (fallbackCompanion != null
                               ? [fallbackCompanion]
                               : const []),
-                      interests: _selected.toList(),
+                      interests: combinedInterests,
                       surprises: _surprises.toList(),
                       avoidances: _avoidances.toList(),
                       specialNeeds: _specialNeeds.toList(),
                     );
-                    widget.onConfirm(_selected.toList(), overrides);
+                    widget.onConfirm(
+                      effectiveCats.isNotEmpty ? effectiveCats : const ['Culture'],
+                      overrides,
+                    );
                   },
           ),
         ],
@@ -1649,6 +1762,13 @@ class _PreferenceChipGroup extends StatelessWidget {
           children: options.map((opt) {
             final active = selected.contains(opt);
             return FilterChip(
+              key: ValueKey('pref-chip-$opt'),
+              avatar: Image.asset(
+                PlanoraAssets.preferenceAsset(opt),
+                width: 18,
+                height: 18,
+                fit: BoxFit.contain,
+              ),
               label: Text(
                 opt,
                 style: PlanoraTypography.bodySmall.copyWith(
@@ -1659,13 +1779,14 @@ class _PreferenceChipGroup extends StatelessWidget {
                   fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                 ),
               ),
+              showCheckmark: false,
               selected: active,
               selectedColor: PlanoraColors.accentSoft,
-              checkmarkColor: PlanoraColors.accentInk,
               backgroundColor: PlanoraColors.surface,
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               side: BorderSide(
                 color: active ? PlanoraColors.accent : PlanoraColors.border,
+                width: active ? 1.4 : 1,
               ),
               onSelected: (_) => onToggle(opt),
             );

@@ -33,6 +33,41 @@ abstract class TripRepository {
     int budgetMinor = 0,
   });
 
+  /// Atomically creates a new Trip together with its Owner Membership, ALL
+  /// initial Stops, Travel Preferences, Budget Metadata, and initial Version
+  /// Snapshot in a single all-or-nothing Firestore WriteBatch.
+  ///
+  /// Uses a deterministic Trip ID derived from `(uid, saveOperationId)` so
+  /// retries, double clicks, and network-drop recoveries are strictly idempotent
+  /// and can never leave orphan 0-stop trips or duplicate trips.
+  Future<Trip> createTripWithStops({
+    required String uid,
+    required String ownerName,
+    required String ownerInitials,
+    String? ownerPhotoUrl,
+    required String saveOperationId,
+    required String title,
+    required String destinationCity,
+    required List<TripStop> stops,
+    TravelDateMode travelDateMode = TravelDateMode.specificDates,
+    DateTime? startDate,
+    DateTime? endDate,
+    int? tripDuration,
+    String? preferredTravelPeriod,
+    int? groupSize,
+    String? budgetType,
+    String? budgetCurrency,
+    int? userBudgetMinor,
+    String destinationCountry = '',
+    double destinationLat = 0,
+    double destinationLng = 0,
+    bool createdWithAI = true,
+    String baseCurrency = 'SGD',
+    int budgetMinor = 0,
+    Map<String, List<String>>? travelPreferences,
+    Map<String, dynamic>? aiBudgetSummary,
+  });
+
   Future<void> updateTrip(Trip trip);
   Future<void> updateTripBudget(
     String tripId,
@@ -338,6 +373,269 @@ class FirestoreTripRepository implements TripRepository {
       // Non-fatal: trip document is already created.
     }
     return trip;
+  }
+
+  /// Produces a deterministic, Firestore-safe document ID from `(uid, saveOperationId)`
+  /// so retrying the same AI itinerary save operation never creates duplicate trips.
+  static String deterministicAiTripId(String uid, String saveOperationId) {
+    final input = '${uid.trim()}|${saveOperationId.trim()}';
+    // FNV-1a 64-bit style dual 32-bit hash (pure Dart, zero extra dependencies, identical on Web/iOS/Android)
+    int h1 = 0x811c9dc5;
+    int h2 = 0x9e3779b9;
+    for (int i = 0; i < input.length; i++) {
+      final c = input.codeUnitAt(i);
+      h1 ^= c;
+      h1 = (h1 * 0x01000193) & 0xffffffff;
+      h2 ^= (c + i);
+      h2 = (h2 * 0x85ebca6b) & 0xffffffff;
+    }
+    final hex1 = h1.toRadixString(16).padLeft(8, '0');
+    final hex2 = h2.toRadixString(16).padLeft(8, '0');
+    return 'ai_$hex1$hex2';
+  }
+
+  @override
+  Future<Trip> createTripWithStops({
+    required String uid,
+    required String ownerName,
+    required String ownerInitials,
+    String? ownerPhotoUrl,
+    required String saveOperationId,
+    required String title,
+    required String destinationCity,
+    required List<TripStop> stops,
+    TravelDateMode travelDateMode = TravelDateMode.specificDates,
+    DateTime? startDate,
+    DateTime? endDate,
+    int? tripDuration,
+    String? preferredTravelPeriod,
+    int? groupSize,
+    String? budgetType,
+    String? budgetCurrency,
+    int? userBudgetMinor,
+    String destinationCountry = '',
+    double destinationLat = 0,
+    double destinationLng = 0,
+    bool createdWithAI = true,
+    String baseCurrency = 'SGD',
+    int budgetMinor = 0,
+    Map<String, List<String>>? travelPreferences,
+    Map<String, dynamic>? aiBudgetSummary,
+  }) async {
+    final trimmedUid = uid.trim();
+    if (trimmedUid.isEmpty) {
+      throw StateError('Please sign in to save this itinerary to your plans.');
+    }
+    final cleanOpId = saveOperationId.trim().isEmpty
+        ? DateTime.now().microsecondsSinceEpoch.toString()
+        : saveOperationId.trim();
+    final tripId = deterministicAiTripId(trimmedUid, cleanOpId);
+    final docRef = _trips.doc(tripId);
+
+    // Idempotency recovery: if this exact saveOperationId already committed on the server
+    // (e.g. client lost connection after server commit and user tapped Retry), return it
+    // cleanly without creating a duplicate trip.
+    try {
+      final existingSnap = await docRef.get();
+      if (existingSnap.exists && existingSnap.data() != null) {
+        final existingTrip = Trip.fromMap(existingSnap.id, existingSnap.data()!);
+        if (existingTrip.createdBy == trimmedUid) {
+          if (existingTrip.stopCount >= stops.length) {
+            return existingTrip;
+          }
+          // Recover an incomplete multi-batch trip by writing missing deterministic stops
+          final recoveryBatch = _firestore.batch();
+          for (int i = 0; i < stops.length; i++) {
+            final s = stops[i];
+            final stopId = 'stop_$i';
+            final stopDoc = TripStop(
+              id: stopId,
+              dayIndex: s.dayIndex,
+              orderRank: s.orderRank,
+              title: s.title,
+              category: s.category,
+              startTime: s.startTime,
+              endTime: s.endTime,
+              statusBadge: s.statusBadge,
+              note: s.note,
+              address: s.address,
+              lat: s.lat,
+              lng: s.lng,
+              imageUrl: s.imageUrl,
+              pricing: s.pricing,
+              transitToNext: s.transitToNext,
+              updatedBy: trimmedUid,
+            );
+            recoveryBatch.set(_stops(tripId).doc(stopId), stopDoc.toMap());
+          }
+          recoveryBatch.update(docRef, {
+            'stopCount': stops.length,
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+          await recoveryBatch.commit();
+          return existingTrip.copyWith(stopCount: stops.length);
+        }
+      }
+    } on FirebaseException catch (e) {
+      // Only ignore not-found / unavailable read before create; surface auth failures immediately
+      if (e.code == 'unauthenticated') rethrow;
+    }
+
+    final now = DateTime.now();
+    final isFlexible = travelDateMode == TravelDateMode.flexibleDuration ||
+        startDate == null ||
+        endDate == null;
+    final cleanBaseCurrency = baseCurrency.trim().toUpperCase().length >= 3 &&
+            baseCurrency.trim().toUpperCase().length <= 4
+        ? baseCurrency.trim().toUpperCase()
+        : 'SGD';
+    final cleanBudgetCurrency = budgetCurrency != null &&
+            budgetCurrency.trim().toUpperCase().length >= 3 &&
+            budgetCurrency.trim().toUpperCase().length <= 4
+        ? budgetCurrency.trim().toUpperCase()
+        : null;
+    final safeOwnerName =
+        ownerName.trim().isEmpty ? 'Traveler' : ownerName.trim();
+    final safeOwnerInitials =
+        ownerInitials.trim().isEmpty ? 'TR' : ownerInitials.trim();
+
+    final trip = Trip(
+      id: tripId,
+      title: title.trim().isEmpty ? 'Untitled Trip' : title.trim(),
+      destination: TripDestination(
+        city: destinationCity.trim().isEmpty
+            ? 'Destination'
+            : destinationCity.trim(),
+        country: destinationCountry.trim(),
+        lat: destinationLat,
+        lng: destinationLng,
+      ),
+      travelDateMode: isFlexible
+          ? TravelDateMode.flexibleDuration
+          : TravelDateMode.specificDates,
+      startDate: isFlexible ? null : startDate,
+      endDate: isFlexible ? null : endDate,
+      tripDuration: (tripDuration ??
+              (!isFlexible
+                  ? (endDate.difference(startDate).inDays + 1)
+                  : 1))
+          .clamp(1, 30),
+      preferredTravelPeriod: preferredTravelPeriod,
+      groupSize: groupSize,
+      budgetType: budgetType,
+      budgetCurrency: cleanBudgetCurrency,
+      userBudgetMinor:
+          userBudgetMinor != null && userBudgetMinor >= 0 ? userBudgetMinor : null,
+      status: TripStatus.upcoming,
+      createdBy: trimmedUid,
+      createdWithAI: createdWithAI,
+      aiSaveOperationId: cleanOpId,
+      travelPreferences: travelPreferences,
+      aiBudgetSummary: aiBudgetSummary,
+      memberIds: [trimmedUid],
+      members: {
+        trimmedUid: TripMember(
+          uid: trimmedUid,
+          name: safeOwnerName,
+          initials: safeOwnerInitials,
+          role: 'owner',
+          photoUrl: ownerPhotoUrl,
+        ),
+      },
+      ledgerConfig: TripLedgerConfig(
+        baseCurrency: cleanBaseCurrency,
+        budgetMinor: budgetMinor < 0 ? 0 : budgetMinor,
+      ),
+      stopCount: stops.length,
+      totalSpentMinor: 0,
+      updatedAt: now,
+    );
+
+    final preparedStops = <TripStop>[
+      for (int i = 0; i < stops.length; i++)
+        TripStop(
+          id: 'stop_$i',
+          dayIndex: stops[i].dayIndex,
+          orderRank: stops[i].orderRank,
+          title: stops[i].title,
+          category: stops[i].category,
+          startTime: stops[i].startTime,
+          endTime: stops[i].endTime,
+          statusBadge: stops[i].statusBadge,
+          note: stops[i].note,
+          address: stops[i].address,
+          lat: stops[i].lat,
+          lng: stops[i].lng,
+          imageUrl: stops[i].imageUrl,
+          pricing: stops[i].pricing,
+          transitToNext: stops[i].transitToNext,
+          updatedBy: trimmedUid,
+        ),
+    ];
+
+    // Single atomic WriteBatch for Trip + Owner Membership + ALL Stops + Initial Version
+    // (Firestore allows up to 500 writes per batch; AI itineraries are <= 180 stops).
+    if (preparedStops.length <= 450) {
+      final batch = _firestore.batch();
+      batch.set(docRef, trip.toMap());
+      for (final stop in preparedStops) {
+        batch.set(_stops(tripId).doc(stop.id), stop.toMap());
+      }
+      final initialVersion = TripVersionSnapshot(
+        id: 'v_initial',
+        tripId: tripId,
+        label: 'Saved AI itinerary (${preparedStops.length} ${preparedStops.length == 1 ? 'stop' : 'stops'})',
+        savedByUid: trimmedUid,
+        savedByName: safeOwnerName,
+        savedByInitials: safeOwnerInitials,
+        savedByPhotoUrl: ownerPhotoUrl,
+        createdAt: now,
+        updatedAt: now,
+        windowStartAt: now,
+        title: trip.title,
+        travelDateMode: trip.travelDateMode,
+        startDate: trip.startDate,
+        endDate: trip.endDate,
+        tripDuration: trip.totalDays,
+        coverPhotoUrl: trip.coverPhotoUrl,
+        stops: preparedStops,
+      );
+      batch.set(_versions(tripId).doc('v_initial'), initialVersion.toMap());
+      await batch.commit();
+      return trip;
+    }
+
+    // Fallback for unusually large (>450 stops) itineraries with automatic cleanup on failure
+    try {
+      final firstBatch = _firestore.batch();
+      firstBatch.set(docRef, trip.copyWith(stopCount: 0).toMap());
+      await firstBatch.commit();
+
+      const chunkSize = 400;
+      for (int i = 0; i < preparedStops.length; i += chunkSize) {
+        final end =
+            (i + chunkSize > preparedStops.length) ? preparedStops.length : i + chunkSize;
+        final slice = preparedStops.sublist(i, end);
+        final chunkBatch = _firestore.batch();
+        for (final stop in slice) {
+          chunkBatch.set(_stops(tripId).doc(stop.id), stop.toMap());
+        }
+        chunkBatch.update(docRef, {
+          'stopCount': end,
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+        await chunkBatch.commit();
+      }
+      return trip;
+    } catch (e) {
+      // Roll back incomplete trip so zero 0-stop orphan trips leak into My Trips
+      try {
+        await deleteTripPermanently(tripId, ownerUid: trimmedUid);
+      } catch (_) {
+        // Best-effort cleanup
+      }
+      rethrow;
+    }
   }
 
   @override

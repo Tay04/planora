@@ -177,6 +177,10 @@ class TravelPlanningState {
     this.linkedTripTitle,
     this.existingStopTitles = const [],
     this.destination,
+    this.destinationCity,
+    this.destinationCountry,
+    this.destinationPlaceId,
+    this.destinationLevel,
     this.pendingCountryOnly,
     this.countryCode,
     this.destinationLat,
@@ -188,15 +192,20 @@ class TravelPlanningState {
     this.preferredTravelPeriod,
     this.pendingDurationConfirmation,
     this.groupSize,
+    this.adultsCount,
+    this.childrenCount,
     this.budgetAmount,
     this.budgetCurrency,
     this.budgetCurrencySource = 'UNSET',
     this.budgetType,
+    this.budgetIncludesAccommodation,
+    this.budgetIncludesFlights,
     this.destinationCurrency,
     this.budgetInUSD,
     this.travelInterests = const [],
     this.additionalPreferences = const [],
     this.tripPreferences,
+    this.tripPreferencesConfirmed = false,
     this.recommendedDestinations = const [],
     this.missingFields = const [],
     this.currentQuestion,
@@ -210,6 +219,10 @@ class TravelPlanningState {
   final String? linkedTripTitle;
   final List<String> existingStopTitles;
   final String? destination;
+  final String? destinationCity;
+  final String? destinationCountry;
+  final String? destinationPlaceId;
+  final String? destinationLevel;
   final String? pendingCountryOnly;
   final String? countryCode;
   final double? destinationLat;
@@ -221,15 +234,20 @@ class TravelPlanningState {
   final String? preferredTravelPeriod;
   final int? pendingDurationConfirmation;
   final int? groupSize;
+  final int? adultsCount;
+  final int? childrenCount;
   final double? budgetAmount;
   final String? budgetCurrency;
   final String budgetCurrencySource;
   final String? budgetType; // 'PER_PERSON' | 'TOTAL_GROUP' | null
+  final bool? budgetIncludesAccommodation;
+  final bool? budgetIncludesFlights;
   final String? destinationCurrency;
   final double? budgetInUSD;
   final List<String> travelInterests;
   final List<String> additionalPreferences;
   final TravelTaste? tripPreferences;
+  final bool tripPreferencesConfirmed;
   final List<String> recommendedDestinations;
   final List<String> missingFields;
   final String? currentQuestion;
@@ -344,6 +362,10 @@ class TravelPlanningState {
       linkedTripTitle: linkedTripTitle ?? this.linkedTripTitle,
       existingStopTitles: existingStopTitles ?? this.existingStopTitles,
       destination: destination,
+      destinationCity: destinationCity,
+      destinationCountry: destinationCountry,
+      destinationPlaceId: destinationPlaceId,
+      destinationLevel: destinationLevel,
       pendingCountryOnly: pendingCountryOnly,
       countryCode: countryCode,
       destinationLat: destinationLat,
@@ -355,16 +377,21 @@ class TravelPlanningState {
       preferredTravelPeriod: preferredTravelPeriod,
       pendingDurationConfirmation: pendingDurationConfirmation,
       groupSize: groupSize,
+      adultsCount: adultsCount,
+      childrenCount: childrenCount,
       budgetAmount: budgetAmount,
       budgetCurrency: budgetCurrency,
       budgetCurrencySource: budgetCurrencySource,
       budgetType: budgetType,
+      budgetIncludesAccommodation: budgetIncludesAccommodation,
+      budgetIncludesFlights: budgetIncludesFlights,
       destinationCurrency: destinationCurrency,
       budgetInUSD: budgetInUSD,
       travelInterests: travelInterests ?? this.travelInterests,
       additionalPreferences:
           additionalPreferences ?? this.additionalPreferences,
       tripPreferences: tripPreferences ?? this.tripPreferences,
+      tripPreferencesConfirmed: tripPreferencesConfirmed,
       recommendedDestinations:
           recommendedDestinations ?? this.recommendedDestinations,
       missingFields: missingFields,
@@ -384,6 +411,10 @@ class TravelPlanningState {
       existingStopTitles:
           List<String>.from(map['existingStopTitles'] ?? const []),
       destination: map['destination'] as String?,
+      destinationCity: map['destinationCity'] as String?,
+      destinationCountry: map['destinationCountry'] as String?,
+      destinationPlaceId: map['destinationPlaceId'] as String?,
+      destinationLevel: map['destinationLevel'] as String?,
       pendingCountryOnly: map['pendingCountryOnly'] as String?,
       countryCode: map['countryCode'] as String?,
       destinationLat: (map['destinationLat'] as num?)?.toDouble(),
@@ -396,10 +427,14 @@ class TravelPlanningState {
       pendingDurationConfirmation:
           (map['pendingDurationConfirmation'] as num?)?.toInt(),
       groupSize: (map['groupSize'] as num?)?.toInt(),
+      adultsCount: (map['adultsCount'] as num?)?.toInt(),
+      childrenCount: (map['childrenCount'] as num?)?.toInt(),
       budgetAmount: (map['budgetAmount'] as num?)?.toDouble(),
       budgetCurrency: map['budgetCurrency'] as String?,
       budgetCurrencySource: (map['budgetCurrencySource'] as String?) ?? 'UNSET',
       budgetType: map['budgetType'] as String?,
+      budgetIncludesAccommodation: map['budgetIncludesAccommodation'] as bool?,
+      budgetIncludesFlights: map['budgetIncludesFlights'] as bool?,
       destinationCurrency: map['destinationCurrency'] as String?,
       budgetInUSD: (map['budgetInUSD'] as num?)?.toDouble(),
       travelInterests: List<String>.from(map['travelInterests'] ?? const []),
@@ -408,6 +443,8 @@ class TravelPlanningState {
       tripPreferences: map['tripPreferences'] is Map<String, dynamic>
           ? TravelTaste.fromMap(map['tripPreferences'] as Map<String, dynamic>)
           : null,
+      tripPreferencesConfirmed:
+          (map['tripPreferencesConfirmed'] as bool?) ?? false,
       recommendedDestinations:
           List<String>.from(map['recommendedDestinations'] ?? const []),
       missingFields: List<String>.from(map['missingFields'] ?? const []),
@@ -425,6 +462,12 @@ class TravelPlanningState {
         if (existingStopTitles.isNotEmpty)
           'existingStopTitles': existingStopTitles,
         'destination': destination,
+        if (destinationCity != null) 'destinationCity': destinationCity,
+        if (destinationCountry != null)
+          'destinationCountry': destinationCountry,
+        if (destinationPlaceId != null)
+          'destinationPlaceId': destinationPlaceId,
+        if (destinationLevel != null) 'destinationLevel': destinationLevel,
         'pendingCountryOnly': pendingCountryOnly,
         'countryCode': countryCode,
         'destinationLat': destinationLat,
@@ -436,15 +479,22 @@ class TravelPlanningState {
         'preferredTravelPeriod': preferredTravelPeriod,
         'pendingDurationConfirmation': pendingDurationConfirmation,
         'groupSize': groupSize,
+        if (adultsCount != null) 'adultsCount': adultsCount,
+        if (childrenCount != null) 'childrenCount': childrenCount,
         'budgetAmount': budgetAmount,
         'budgetCurrency': budgetCurrency,
         'budgetCurrencySource': budgetCurrencySource,
         'budgetType': budgetType,
+        if (budgetIncludesAccommodation != null)
+          'budgetIncludesAccommodation': budgetIncludesAccommodation,
+        if (budgetIncludesFlights != null)
+          'budgetIncludesFlights': budgetIncludesFlights,
         'destinationCurrency': destinationCurrency,
         'budgetInUSD': budgetInUSD,
         'travelInterests': travelInterests,
         'additionalPreferences': additionalPreferences,
         'tripPreferences': tripPreferences?.toMap(),
+        'tripPreferencesConfirmed': tripPreferencesConfirmed,
         'recommendedDestinations': recommendedDestinations,
         'missingFields': missingFields,
         'currentQuestion': currentQuestion,
@@ -466,6 +516,12 @@ class AiStopDraft {
     required this.lng,
     required this.estimatedCostMinor,
     this.estimatedCostUsd = 0,
+    this.estimatedCostMinUsd,
+    this.estimatedCostMaxUsd,
+    this.estimatedTransportCostUsd = 0,
+    this.costScope = 'PER_PERSON',
+    this.durationMin,
+    this.openingHoursNote,
     this.requiresAdvanceBooking = false,
     this.imageUrl,
     this.pricing,
@@ -483,10 +539,28 @@ class AiStopDraft {
   final double lng;
   final int estimatedCostMinor;
   final double estimatedCostUsd;
+  final double? estimatedCostMinUsd;
+  final double? estimatedCostMaxUsd;
+  final double estimatedTransportCostUsd;
+  final String costScope;
+  final int? durationMin;
+  final String? openingHoursNote;
   final bool requiresAdvanceBooking;
   final String? imageUrl;
   final PlacePricing? pricing;
   final TransitInfo? transitToNext;
+
+  int? get effectiveDurationMin {
+    if (durationMin != null && durationMin! >= 10) return durationMin;
+    final s = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(startTime.trim());
+    final e = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(endTime.trim());
+    if (s == null || e == null) return null;
+    final sm = int.parse(s.group(1)!) * 60 + int.parse(s.group(2)!);
+    var em = int.parse(e.group(1)!) * 60 + int.parse(e.group(2)!);
+    if (em <= sm) em += 24 * 60;
+    final diff = em - sm;
+    return (diff >= 10 && diff <= 720) ? diff : null;
+  }
 
   factory AiStopDraft.fromMap(Map<String, dynamic> map) {
     final transit = map['transitToNext'] as Map<String, dynamic>?;
@@ -503,6 +577,13 @@ class AiStopDraft {
       lng: (map['lng'] as num?)?.toDouble() ?? 0,
       estimatedCostMinor: (map['estimatedCostMinor'] as num?)?.toInt() ?? 0,
       estimatedCostUsd: (map['estimatedCostUsd'] as num?)?.toDouble() ?? 0,
+      estimatedCostMinUsd: (map['estimatedCostMinUsd'] as num?)?.toDouble(),
+      estimatedCostMaxUsd: (map['estimatedCostMaxUsd'] as num?)?.toDouble(),
+      estimatedTransportCostUsd:
+          (map['estimatedTransportCostUsd'] as num?)?.toDouble() ?? 0,
+      costScope: (map['costScope'] as String?) ?? 'PER_PERSON',
+      durationMin: (map['durationMin'] as num?)?.toInt(),
+      openingHoursNote: (map['openingHoursNote'] as String?)?.trim(),
       requiresAdvanceBooking: (map['requiresAdvanceBooking'] as bool?) ?? false,
       imageUrl: map['imageUrl'] as String?,
       pricing: pricingMap != null ? PlacePricing.fromMap(pricingMap) : null,
@@ -526,6 +607,12 @@ class AiStopDraft {
       lng: lng,
       estimatedCostMinor: estimatedCostMinor,
       estimatedCostUsd: estimatedCostUsd,
+      estimatedCostMinUsd: estimatedCostMinUsd,
+      estimatedCostMaxUsd: estimatedCostMaxUsd,
+      estimatedTransportCostUsd: estimatedTransportCostUsd,
+      costScope: costScope,
+      durationMin: durationMin,
+      openingHoursNote: openingHoursNote,
       requiresAdvanceBooking: requiresAdvanceBooking,
       imageUrl: imageUrl,
       pricing: pricing ?? this.pricing,
@@ -545,10 +632,168 @@ class AiStopDraft {
         'lng': lng,
         'estimatedCostMinor': estimatedCostMinor,
         'estimatedCostUsd': estimatedCostUsd,
+        if (estimatedCostMinUsd != null)
+          'estimatedCostMinUsd': estimatedCostMinUsd,
+        if (estimatedCostMaxUsd != null)
+          'estimatedCostMaxUsd': estimatedCostMaxUsd,
+        'estimatedTransportCostUsd': estimatedTransportCostUsd,
+        'costScope': costScope,
+        if (durationMin != null) 'durationMin': durationMin,
+        if (openingHoursNote != null && openingHoursNote!.isNotEmpty)
+          'openingHoursNote': openingHoursNote,
         'requiresAdvanceBooking': requiresAdvanceBooking,
         if (imageUrl != null) 'imageUrl': imageUrl,
         if (pricing != null) 'pricing': pricing!.toMap(),
         if (transitToNext != null) 'transitToNext': transitToNext!.toMap(),
+      };
+}
+
+class AiBudgetCategoryBreakdown {
+  const AiBudgetCategoryBreakdown({
+    required this.key,
+    required this.label,
+    required this.minUserCurrencyMinor,
+    required this.maxUserCurrencyMinor,
+    this.itemCount = 0,
+    this.pricedItemCount = 0,
+    this.missingPriceCount = 0,
+    this.isSharedCost = false,
+    this.note,
+  });
+
+  final String key;
+  final String label;
+  final int minUserCurrencyMinor;
+  final int maxUserCurrencyMinor;
+  final int itemCount;
+  final int pricedItemCount;
+  final int missingPriceCount;
+  final bool isSharedCost;
+  final String? note;
+
+  factory AiBudgetCategoryBreakdown.fromMap(Map<String, dynamic> map) {
+    return AiBudgetCategoryBreakdown(
+      key: (map['key'] as String?) ?? 'OTHERS',
+      label: (map['label'] as String?) ?? 'Others',
+      minUserCurrencyMinor:
+          (map['minUserCurrencyMinor'] as num?)?.toInt() ?? 0,
+      maxUserCurrencyMinor:
+          (map['maxUserCurrencyMinor'] as num?)?.toInt() ?? 0,
+      itemCount: (map['itemCount'] as num?)?.toInt() ?? 0,
+      pricedItemCount: (map['pricedItemCount'] as num?)?.toInt() ?? 0,
+      missingPriceCount: (map['missingPriceCount'] as num?)?.toInt() ?? 0,
+      isSharedCost: (map['isSharedCost'] as bool?) ?? false,
+      note: (map['note'] as String?)?.trim(),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'key': key,
+        'label': label,
+        'minUserCurrencyMinor': minUserCurrencyMinor,
+        'maxUserCurrencyMinor': maxUserCurrencyMinor,
+        'itemCount': itemCount,
+        'pricedItemCount': pricedItemCount,
+        'missingPriceCount': missingPriceCount,
+        'isSharedCost': isSharedCost,
+        if (note != null && note!.isNotEmpty) 'note': note,
+      };
+}
+
+class AiTransportSegment {
+  const AiTransportSegment({
+    required this.dayIndex,
+    this.fromIndex = 0,
+    this.toIndex = 1,
+    required this.fromTitle,
+    required this.toTitle,
+    required this.mode,
+    this.modeLabel = 'Walk',
+    required this.distanceM,
+    required this.durationMin,
+    this.estimatedCostMinUserMinor,
+    this.estimatedCostMaxUserMinor,
+    this.costScope = 'FREE',
+    this.pricingStatus = 'FREE',
+    this.reason = '',
+    this.sourceMethod = '',
+    this.sourceUrl,
+    this.fxBasis,
+  });
+
+  final int dayIndex;
+  final int fromIndex;
+  final int toIndex;
+  final String fromTitle;
+  final String toTitle;
+  final String mode; // 'walk' | 'drive' | 'transit'
+  final String modeLabel;
+  final int distanceM;
+  final int durationMin;
+  final int? estimatedCostMinUserMinor;
+  final int? estimatedCostMaxUserMinor;
+  final String costScope; // 'FREE' | 'PER_PERSON' | 'PER_VEHICLE'
+  final String pricingStatus; // 'FREE' | 'VERIFIED' | 'ESTIMATED' | 'UNAVAILABLE'
+  final String reason;
+  final String sourceMethod;
+  final String? sourceUrl;
+  final String? fxBasis;
+
+  String get formattedDistance => distanceM >= 1000
+      ? '${(distanceM / 1000).toStringAsFixed(1)} km'
+      : '$distanceM m';
+
+  factory AiTransportSegment.fromMap(Map<String, dynamic> map) {
+    final mode = (map['mode'] as String?) ?? 'walk';
+    return AiTransportSegment(
+      dayIndex: (map['dayIndex'] as num?)?.toInt() ?? 1,
+      fromIndex: (map['fromIndex'] as num?)?.toInt() ?? 0,
+      toIndex: (map['toIndex'] as num?)?.toInt() ?? 1,
+      fromTitle: (map['fromTitle'] as String?)?.trim() ?? 'Stop',
+      toTitle: (map['toTitle'] as String?)?.trim() ?? 'Next stop',
+      mode: mode,
+      modeLabel: (map['modeLabel'] as String?)?.trim().isNotEmpty == true
+          ? (map['modeLabel'] as String).trim()
+          : (mode == 'drive'
+              ? 'Ride-hailing / Taxi'
+              : mode == 'transit'
+                  ? 'Public Transit'
+                  : 'Walk'),
+      distanceM: (map['distanceM'] as num?)?.toInt() ?? 0,
+      durationMin: (map['durationMin'] as num?)?.toInt() ?? 1,
+      estimatedCostMinUserMinor:
+          (map['estimatedCostMinUserMinor'] as num?)?.toInt(),
+      estimatedCostMaxUserMinor:
+          (map['estimatedCostMaxUserMinor'] as num?)?.toInt(),
+      costScope: (map['costScope'] as String?)?.trim() ?? 'FREE',
+      pricingStatus: (map['pricingStatus'] as String?)?.trim() ?? 'FREE',
+      reason: (map['reason'] as String?)?.trim() ?? '',
+      sourceMethod: (map['sourceMethod'] as String?)?.trim() ?? '',
+      sourceUrl: (map['sourceUrl'] as String?)?.trim(),
+      fxBasis: (map['fxBasis'] as String?)?.trim(),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'dayIndex': dayIndex,
+        'fromIndex': fromIndex,
+        'toIndex': toIndex,
+        'fromTitle': fromTitle,
+        'toTitle': toTitle,
+        'mode': mode,
+        'modeLabel': modeLabel,
+        'distanceM': distanceM,
+        'durationMin': durationMin,
+        if (estimatedCostMinUserMinor != null)
+          'estimatedCostMinUserMinor': estimatedCostMinUserMinor,
+        if (estimatedCostMaxUserMinor != null)
+          'estimatedCostMaxUserMinor': estimatedCostMaxUserMinor,
+        'costScope': costScope,
+        'pricingStatus': pricingStatus,
+        if (reason.isNotEmpty) 'reason': reason,
+        if (sourceMethod.isNotEmpty) 'sourceMethod': sourceMethod,
+        if (sourceUrl != null && sourceUrl!.isNotEmpty) 'sourceUrl': sourceUrl,
+        if (fxBasis != null && fxBasis!.isNotEmpty) 'fxBasis': fxBasis,
       };
 }
 
@@ -558,12 +803,28 @@ class AiBudgetSummary {
     required this.userBudgetCurrency,
     required this.budgetType,
     required this.groupSize,
+    this.adultsCount = 1,
+    this.childrenCount = 0,
     required this.budgetInUSD,
     required this.destinationCurrency,
     required this.estimatedTotalUsd,
     required this.estimatedTotalDestinationMinor,
     required this.estimatedTotalUserCurrencyMinor,
+    this.estimatedMinUserCurrencyMinor,
+    this.estimatedMaxUserCurrencyMinor,
     required this.remainingUserCurrencyMinor,
+    this.remainingMinUserCurrencyMinor,
+    this.remainingMaxUserCurrencyMinor,
+    this.budgetStatus = 'INCOMPLETE_ESTIMATE',
+    this.budgetStatusReason = '',
+    this.isPartialEstimate = false,
+    this.missingPriceCount = 0,
+    this.missingPriceItems = const [],
+    this.planningAssumptions = const [],
+    this.optimizationApplied = false,
+    this.optimizationNote,
+    this.categoryBreakdown = const [],
+    this.transportSegments = const [],
     required this.exchangeRateProvider,
     required this.exchangeRateFetchedAt,
     required this.usdToDestinationRate,
@@ -574,32 +835,137 @@ class AiBudgetSummary {
   final String userBudgetCurrency;
   final String budgetType;
   final int groupSize;
+  final int adultsCount;
+  final int childrenCount;
   final double budgetInUSD;
   final String destinationCurrency;
   final double estimatedTotalUsd;
   final int estimatedTotalDestinationMinor;
   final int estimatedTotalUserCurrencyMinor;
+  final int? estimatedMinUserCurrencyMinor;
+  final int? estimatedMaxUserCurrencyMinor;
   final int remainingUserCurrencyMinor;
+  final int? remainingMinUserCurrencyMinor;
+  final int? remainingMaxUserCurrencyMinor;
+  final String budgetStatus;
+  final String budgetStatusReason;
+  final bool isPartialEstimate;
+  final int missingPriceCount;
+  final List<String> missingPriceItems;
+  final List<String> planningAssumptions;
+  final bool optimizationApplied;
+  final String? optimizationNote;
+  final List<AiBudgetCategoryBreakdown> categoryBreakdown;
+  final List<AiTransportSegment> transportSegments;
   final String exchangeRateProvider;
   final String exchangeRateFetchedAt;
   final double usdToDestinationRate;
   final double baseToUsdRate;
 
+  int get effectiveMinUserMinor =>
+      estimatedMinUserCurrencyMinor ?? estimatedTotalUserCurrencyMinor;
+  int get effectiveMaxUserMinor =>
+      estimatedMaxUserCurrencyMinor ?? estimatedTotalUserCurrencyMinor;
+  int get effectiveRemainingMinMinor =>
+      remainingMinUserCurrencyMinor ?? remainingUserCurrencyMinor;
+  int get effectiveRemainingMaxMinor =>
+      remainingMaxUserCurrencyMinor ?? remainingUserCurrencyMinor;
+
+  static const Set<String> _zeroDecimalCurrencies = {
+    'JPY',
+    'KRW',
+    'IDR',
+    'VND',
+  };
+
+  String formatMinorAmount(int minor, {bool includeCode = true}) {
+    final code = userBudgetCurrency.trim().toUpperCase();
+    final isNeg = minor < 0;
+    final absMajor = minor.abs() / 100.0;
+    final zeroDec = _zeroDecimalCurrencies.contains(code);
+    final numStr = zeroDec
+        ? NumberFormat('#,##0').format(absMajor.round())
+        : (absMajor == absMajor.roundToDouble()
+            ? NumberFormat('#,##0').format(absMajor.round())
+            : NumberFormat('#,##0.00').format(absMajor));
+    final prefix = isNeg ? '-' : '';
+    return includeCode ? '$prefix$code $numStr' : '$prefix$numStr';
+  }
+
+  String formatMinorRange(int minMinor, int maxMinor) {
+    if ((maxMinor - minMinor).abs() < 50) {
+      return formatMinorAmount(minMinor);
+    }
+    return '${formatMinorAmount(minMinor)}–${formatMinorAmount(maxMinor, includeCode: false)}';
+  }
+
+  String get formattedTotalBudget =>
+      formatMinorAmount((userBudgetAmount * 100).round());
+
+  String get formattedEstimatedExpenditure =>
+      formatMinorRange(effectiveMinUserMinor, effectiveMaxUserMinor);
+
+  String get formattedRemainingBudget {
+    final lo = effectiveRemainingMinMinor;
+    final hi = effectiveRemainingMaxMinor;
+    if ((hi - lo).abs() < 50) {
+      return formatMinorAmount(lo);
+    }
+    return '${formatMinorAmount(lo)} to ${formatMinorAmount(hi, includeCode: false)}';
+  }
+
   factory AiBudgetSummary.fromMap(Map<String, dynamic> map) {
+    final estTotal =
+        (map['estimatedTotalUserCurrencyMinor'] as num?)?.toInt() ?? 0;
+    final remTotal =
+        (map['remainingUserCurrencyMinor'] as num?)?.toInt() ?? 0;
+    final rawBreakdown = map['categoryBreakdown'] as List<dynamic>? ?? const [];
+    final rawSegments = map['transportSegments'] as List<dynamic>? ?? const [];
+    final gSize = (map['groupSize'] as num?)?.toInt() ?? 1;
+    final kids = (map['childrenCount'] as num?)?.toInt() ?? 0;
+    final adults = (map['adultsCount'] as num?)?.toInt() ??
+        (gSize - kids).clamp(1, gSize);
     return AiBudgetSummary(
       userBudgetAmount: (map['userBudgetAmount'] as num?)?.toDouble() ?? 0,
       userBudgetCurrency: (map['userBudgetCurrency'] as String?) ?? 'USD',
       budgetType: (map['budgetType'] as String?) ?? 'PER_PERSON',
-      groupSize: (map['groupSize'] as num?)?.toInt() ?? 1,
+      groupSize: gSize,
+      adultsCount: adults,
+      childrenCount: kids,
       budgetInUSD: (map['budgetInUSD'] as num?)?.toDouble() ?? 0,
       destinationCurrency: (map['destinationCurrency'] as String?) ?? 'USD',
       estimatedTotalUsd: (map['estimatedTotalUsd'] as num?)?.toDouble() ?? 0,
       estimatedTotalDestinationMinor:
           (map['estimatedTotalDestinationMinor'] as num?)?.toInt() ?? 0,
-      estimatedTotalUserCurrencyMinor:
-          (map['estimatedTotalUserCurrencyMinor'] as num?)?.toInt() ?? 0,
-      remainingUserCurrencyMinor:
-          (map['remainingUserCurrencyMinor'] as num?)?.toInt() ?? 0,
+      estimatedTotalUserCurrencyMinor: estTotal,
+      estimatedMinUserCurrencyMinor:
+          (map['estimatedMinUserCurrencyMinor'] as num?)?.toInt() ?? estTotal,
+      estimatedMaxUserCurrencyMinor:
+          (map['estimatedMaxUserCurrencyMinor'] as num?)?.toInt() ?? estTotal,
+      remainingUserCurrencyMinor: remTotal,
+      remainingMinUserCurrencyMinor:
+          (map['remainingMinUserCurrencyMinor'] as num?)?.toInt() ?? remTotal,
+      remainingMaxUserCurrencyMinor:
+          (map['remainingMaxUserCurrencyMinor'] as num?)?.toInt() ?? remTotal,
+      budgetStatus:
+          (map['budgetStatus'] as String?) ?? 'INCOMPLETE_ESTIMATE',
+      budgetStatusReason: (map['budgetStatusReason'] as String?) ?? '',
+      isPartialEstimate: (map['isPartialEstimate'] as bool?) ?? false,
+      missingPriceCount: (map['missingPriceCount'] as num?)?.toInt() ?? 0,
+      missingPriceItems:
+          List<String>.from(map['missingPriceItems'] ?? const <String>[]),
+      planningAssumptions:
+          List<String>.from(map['planningAssumptions'] ?? const <String>[]),
+      optimizationApplied: (map['optimizationApplied'] as bool?) ?? false,
+      optimizationNote: (map['optimizationNote'] as String?)?.trim(),
+      categoryBreakdown: rawBreakdown
+          .whereType<Map<String, dynamic>>()
+          .map(AiBudgetCategoryBreakdown.fromMap)
+          .toList(),
+      transportSegments: rawSegments
+          .whereType<Map<String, dynamic>>()
+          .map(AiTransportSegment.fromMap)
+          .toList(),
       exchangeRateProvider: (map['exchangeRateProvider'] as String?) ?? 'fx',
       exchangeRateFetchedAt: (map['exchangeRateFetchedAt'] as String?) ?? '',
       usdToDestinationRate:
@@ -613,12 +979,32 @@ class AiBudgetSummary {
         'userBudgetCurrency': userBudgetCurrency,
         'budgetType': budgetType,
         'groupSize': groupSize,
+        'adultsCount': adultsCount,
+        'childrenCount': childrenCount,
         'budgetInUSD': budgetInUSD,
         'destinationCurrency': destinationCurrency,
         'estimatedTotalUsd': estimatedTotalUsd,
         'estimatedTotalDestinationMinor': estimatedTotalDestinationMinor,
         'estimatedTotalUserCurrencyMinor': estimatedTotalUserCurrencyMinor,
+        'estimatedMinUserCurrencyMinor': effectiveMinUserMinor,
+        'estimatedMaxUserCurrencyMinor': effectiveMaxUserMinor,
         'remainingUserCurrencyMinor': remainingUserCurrencyMinor,
+        'remainingMinUserCurrencyMinor': effectiveRemainingMinMinor,
+        'remainingMaxUserCurrencyMinor': effectiveRemainingMaxMinor,
+        'budgetStatus': budgetStatus,
+        'budgetStatusReason': budgetStatusReason,
+        'isPartialEstimate': isPartialEstimate,
+        'missingPriceCount': missingPriceCount,
+        'missingPriceItems': missingPriceItems,
+        'planningAssumptions': planningAssumptions,
+        'optimizationApplied': optimizationApplied,
+        if (optimizationNote != null && optimizationNote!.isNotEmpty)
+          'optimizationNote': optimizationNote,
+        'categoryBreakdown':
+            categoryBreakdown.map((c) => c.toMap()).toList(),
+        if (transportSegments.isNotEmpty)
+          'transportSegments':
+              transportSegments.map((s) => s.toMap()).toList(),
         'exchangeRateProvider': exchangeRateProvider,
         'exchangeRateFetchedAt': exchangeRateFetchedAt,
         'usdToDestinationRate': usdToDestinationRate,
@@ -645,6 +1031,14 @@ class AiRouteCard {
     this.dateFlexibilityNote,
     this.pacingNote,
     this.pricingStatus = 'COMPLETE',
+    this.travelInterests = const [],
+    this.travelPreferencesSummary = const [],
+    this.confirmedExperiences = const [],
+    this.confirmedAvoidances = const [],
+    this.confirmedSpecialNeeds = const [],
+    this.confirmedSurprises = const [],
+    this.adultsCount,
+    this.childrenCount,
     required this.highlights,
     required this.stops,
   });
@@ -669,6 +1063,14 @@ class AiRouteCard {
   /// 'PENDING' when decoupled async DeepSeek pricing lookup is still needed
   /// for uncached stops; 'COMPLETE' once all stops are hydrated.
   final String pricingStatus;
+  final List<String> travelInterests;
+  final List<String> travelPreferencesSummary;
+  final List<String> confirmedExperiences;
+  final List<String> confirmedAvoidances;
+  final List<String> confirmedSpecialNeeds;
+  final List<String> confirmedSurprises;
+  final int? adultsCount;
+  final int? childrenCount;
   final List<String> highlights;
   final List<AiStopDraft> stops;
 
@@ -679,6 +1081,8 @@ class AiRouteCard {
 
   AiRouteCard copyWith({
     String? pricingStatus,
+    AiBudgetSummary? budgetSummary,
+    int? totalEstimatedBudgetMinor,
     List<AiStopDraft>? stops,
   }) {
     return AiRouteCard(
@@ -693,12 +1097,21 @@ class AiRouteCard {
       preferredTravelPeriod: preferredTravelPeriod,
       days: days,
       currency: currency,
-      totalEstimatedBudgetMinor: totalEstimatedBudgetMinor,
-      budgetSummary: budgetSummary,
+      totalEstimatedBudgetMinor:
+          totalEstimatedBudgetMinor ?? this.totalEstimatedBudgetMinor,
+      budgetSummary: budgetSummary ?? this.budgetSummary,
       weatherNotice: weatherNotice,
       dateFlexibilityNote: dateFlexibilityNote,
       pacingNote: pacingNote,
       pricingStatus: pricingStatus ?? this.pricingStatus,
+      travelInterests: travelInterests,
+      travelPreferencesSummary: travelPreferencesSummary,
+      confirmedExperiences: confirmedExperiences,
+      confirmedAvoidances: confirmedAvoidances,
+      confirmedSpecialNeeds: confirmedSpecialNeeds,
+      confirmedSurprises: confirmedSurprises,
+      adultsCount: adultsCount,
+      childrenCount: childrenCount,
       highlights: highlights,
       stops: stops ?? this.stops,
     );
@@ -746,6 +1159,25 @@ class AiRouteCard {
       dateFlexibilityNote: map['dateFlexibilityNote'] as String?,
       pacingNote: map['pacingNote'] as String?,
       pricingStatus: (map['pricingStatus'] as String?) ?? 'COMPLETE',
+      travelInterests:
+          List<String>.from(map['travelInterests'] ?? const <String>[]),
+      travelPreferencesSummary: List<String>.from(
+        map['travelPreferencesSummary'] ?? const <String>[],
+      ),
+      confirmedExperiences: List<String>.from(
+        map['confirmedExperiences'] ?? const <String>[],
+      ),
+      confirmedAvoidances: List<String>.from(
+        map['confirmedAvoidances'] ?? const <String>[],
+      ),
+      confirmedSpecialNeeds: List<String>.from(
+        map['confirmedSpecialNeeds'] ?? const <String>[],
+      ),
+      confirmedSurprises: List<String>.from(
+        map['confirmedSurprises'] ?? const <String>[],
+      ),
+      adultsCount: (map['adultsCount'] as num?)?.toInt(),
+      childrenCount: (map['childrenCount'] as num?)?.toInt(),
       highlights: List<String>.from(map['highlights'] ?? const <String>[]),
       stops: rawStops
           .whereType<Map<String, dynamic>>()
@@ -772,6 +1204,19 @@ class AiRouteCard {
         'dateFlexibilityNote': dateFlexibilityNote,
         if (pacingNote != null) 'pacingNote': pacingNote,
         'pricingStatus': pricingStatus,
+        if (travelInterests.isNotEmpty) 'travelInterests': travelInterests,
+        if (travelPreferencesSummary.isNotEmpty)
+          'travelPreferencesSummary': travelPreferencesSummary,
+        if (confirmedExperiences.isNotEmpty)
+          'confirmedExperiences': confirmedExperiences,
+        if (confirmedAvoidances.isNotEmpty)
+          'confirmedAvoidances': confirmedAvoidances,
+        if (confirmedSpecialNeeds.isNotEmpty)
+          'confirmedSpecialNeeds': confirmedSpecialNeeds,
+        if (confirmedSurprises.isNotEmpty)
+          'confirmedSurprises': confirmedSurprises,
+        if (adultsCount != null) 'adultsCount': adultsCount,
+        if (childrenCount != null) 'childrenCount': childrenCount,
         'highlights': highlights,
         'stops': stops.map((s) => s.toMap()).toList(),
       };
@@ -1205,6 +1650,19 @@ abstract class AskAiRepository {
       yield res;
     }
   }
+
+  /// Calls backend `POST /api/v1/ai/recalculate-budget` to deterministically
+  /// recompute Estimated Expenditure, Remaining Budget, Budget Status, and
+  /// Category Breakdown after async pricing or partial activity selection.
+  Future<AiBudgetSummary?> recalculateBudget({
+    required List<AiStopDraft> stops,
+    required AiBudgetSummary currentSummary,
+    String pricingStatus = 'COMPLETE',
+    bool? budgetIncludesAccommodation,
+    bool? budgetIncludesFlights,
+    CancelToken? cancelToken,
+  }) async =>
+      null;
 }
 
 /// Live Ask AI repository calling Express BFF `/api/v1/ai/chat/stream`
@@ -1437,6 +1895,43 @@ class LiveAskAiRepository implements AskAiRepository {
         );
         if (fallback.isNotEmpty) yield fallback;
       }
+    }
+  }
+
+  @override
+  Future<AiBudgetSummary?> recalculateBudget({
+    required List<AiStopDraft> stops,
+    required AiBudgetSummary currentSummary,
+    String pricingStatus = 'COMPLETE',
+    bool? budgetIncludesAccommodation,
+    bool? budgetIncludesFlights,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final json = await _api.postJson(
+        '/api/v1/ai/recalculate-budget',
+        body: {
+          'stops': stops.map((s) => s.toMap()).toList(),
+          'userBudgetAmount': currentSummary.userBudgetAmount,
+          'userBudgetCurrency': currentSummary.userBudgetCurrency,
+          'destinationCurrency': currentSummary.destinationCurrency,
+          'budgetType': currentSummary.budgetType,
+          'groupSize': currentSummary.groupSize,
+          'adultsCount': currentSummary.adultsCount,
+          'childrenCount': currentSummary.childrenCount,
+          'budgetIncludesAccommodation': ?budgetIncludesAccommodation,
+          'budgetIncludesFlights': ?budgetIncludesFlights,
+          'pricingStatus': pricingStatus,
+          'optimizationApplied': currentSummary.optimizationApplied,
+          'optimizationNote': ?currentSummary.optimizationNote,
+        },
+        cancelToken: cancelToken,
+      );
+      final data = json['data'] as Map<String, dynamic>? ?? const {};
+      final summaryMap = data['budgetSummary'] as Map<String, dynamic>?;
+      return summaryMap != null ? AiBudgetSummary.fromMap(summaryMap) : null;
+    } catch (_) {
+      return null;
     }
   }
 }

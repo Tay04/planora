@@ -238,6 +238,9 @@ class Trip {
     required this.status,
     required this.createdBy,
     required this.createdWithAI,
+    this.aiSaveOperationId,
+    this.travelPreferences,
+    this.aiBudgetSummary,
     required this.memberIds,
     required this.members,
     required this.ledgerConfig,
@@ -262,6 +265,9 @@ class Trip {
   final TripStatus status;
   final String createdBy;
   final bool createdWithAI;
+  final String? aiSaveOperationId;
+  final Map<String, List<String>>? travelPreferences;
+  final Map<String, dynamic>? aiBudgetSummary;
   final List<String> memberIds;
   final Map<String, TripMember> members;
   final TripLedgerConfig ledgerConfig;
@@ -606,6 +612,9 @@ class Trip {
     bool clearCoverPhoto = false,
     TripStatus? status,
     bool? createdWithAI,
+    String? aiSaveOperationId,
+    Map<String, List<String>>? travelPreferences,
+    Map<String, dynamic>? aiBudgetSummary,
     List<String>? memberIds,
     Map<String, TripMember>? members,
     TripLedgerConfig? ledgerConfig,
@@ -632,6 +641,9 @@ class Trip {
       status: status ?? this.status,
       createdBy: createdBy,
       createdWithAI: createdWithAI ?? this.createdWithAI,
+      aiSaveOperationId: aiSaveOperationId ?? this.aiSaveOperationId,
+      travelPreferences: travelPreferences ?? this.travelPreferences,
+      aiBudgetSummary: aiBudgetSummary ?? this.aiBudgetSummary,
       memberIds: memberIds ?? this.memberIds,
       members: members ?? this.members,
       ledgerConfig: ledgerConfig ?? this.ledgerConfig,
@@ -693,6 +705,13 @@ class Trip {
       status: TripStatus.fromString(map['status'] as String?),
       createdBy: (map['createdBy'] as String?) ?? '',
       createdWithAI: (map['createdWithAI'] as bool?) ?? false,
+      aiSaveOperationId: (map['aiSaveOperationId'] as String?)?.trim(),
+      travelPreferences: _parseTravelPreferencesMap(map['travelPreferences']),
+      aiBudgetSummary: map['aiBudgetSummary'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(
+              map['aiBudgetSummary'] as Map<String, dynamic>,
+            )
+          : null,
       memberIds: List<String>.from(map['memberIds'] ?? const <String>[]),
       members: parsedMembers,
       ledgerConfig: TripLedgerConfig.fromMap(
@@ -730,6 +749,11 @@ class Trip {
             : null;
     final safeDuration = totalDays.clamp(1, 30);
 
+    final safeSaveOpId = aiSaveOperationId != null
+        ? _clampStr(aiSaveOperationId!, 128)
+        : null;
+    final cleanTravelPrefs = _sanitizeTravelPreferencesMap(travelPreferences);
+
     return {
       'title': safeTitle,
       'destination': {
@@ -759,6 +783,10 @@ class Trip {
       'status': status.name,
       'createdBy': createdBy,
       'createdWithAI': createdWithAI,
+      if (safeSaveOpId != null && safeSaveOpId.isNotEmpty)
+        'aiSaveOperationId': safeSaveOpId,
+      'travelPreferences': ?cleanTravelPrefs,
+      'aiBudgetSummary': ?aiBudgetSummary,
       'memberIds': memberIds,
       'members': members.map((k, v) => MapEntry(k, v.toMap())),
       'ledgerConfig': safeLedger.toMap(),
@@ -767,18 +795,93 @@ class Trip {
       'updatedAt': Timestamp.fromDate(updatedAt),
     };
   }
+
+  static Map<String, List<String>>? _parseTravelPreferencesMap(dynamic raw) {
+    if (raw is! Map) return null;
+    const allowed = [
+      'interests',
+      'experiences',
+      'avoidances',
+      'specialNeeds',
+      'surprises',
+    ];
+    final out = <String, List<String>>{};
+    for (final key in allowed) {
+      final list = raw[key];
+      if (list is List && list.isNotEmpty) {
+        out[key] = list.map((e) => e.toString()).toList();
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  static Map<String, List<String>>? _sanitizeTravelPreferencesMap(
+    Map<String, List<String>>? raw,
+  ) {
+    if (raw == null || raw.isEmpty) return null;
+    const allowed = [
+      'interests',
+      'experiences',
+      'avoidances',
+      'specialNeeds',
+      'surprises',
+    ];
+    final out = <String, List<String>>{};
+    for (final key in allowed) {
+      final list = raw[key];
+      if (list != null && list.isNotEmpty) {
+        out[key] = list
+            .map((e) => _clampStr(e, 80))
+            .where((e) => e.isNotEmpty)
+            .take(15)
+            .toList();
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
 }
 
 class TransitInfo {
   const TransitInfo({
     required this.mode,
+    this.modeLabel,
     required this.distanceM,
     required this.durationMin,
+    this.reason,
+    this.pricingStatus,
+    this.estimatedCostMinUserMinor,
+    this.estimatedCostMaxUserMinor,
+    this.costScope,
+    this.sourceMethod,
+    this.sourceUrl,
   });
 
   final String mode; // 'walk' | 'drive' | 'transit'
+  final String? modeLabel;
   final int distanceM;
   final int durationMin;
+  final String? reason;
+  final String? pricingStatus; // 'FREE' | 'VERIFIED' | 'ESTIMATED' | 'UNAVAILABLE'
+  final int? estimatedCostMinUserMinor;
+  final int? estimatedCostMaxUserMinor;
+  final String? costScope; // 'FREE' | 'PER_PERSON' | 'PER_VEHICLE'
+  final String? sourceMethod;
+  final String? sourceUrl;
+
+  String get effectiveModeLabel {
+    if (modeLabel != null && modeLabel!.trim().isNotEmpty) {
+      return modeLabel!.trim();
+    }
+    return switch (mode) {
+      'drive' => 'Ride-hailing / Taxi',
+      'transit' => 'Public Transit',
+      _ => 'Walk',
+    };
+  }
+
+  String get formattedDistance => distanceM >= 1000
+      ? '${(distanceM / 1000).toStringAsFixed(1)} km'
+      : '$distanceM m';
 
   String get formatted {
     final prefix = switch (mode) {
@@ -786,25 +889,74 @@ class TransitInfo {
       'transit' => 'Transit',
       _ => 'Walk',
     };
-    final dist = distanceM >= 1000
-        ? '${(distanceM / 1000).toStringAsFixed(1)} km'
-        : '$distanceM m';
-    return '$prefix $dist · $durationMin min';
+    return '$prefix $formattedDistance · $durationMin min';
   }
 
   factory TransitInfo.fromMap(Map<String, dynamic> map) {
     return TransitInfo(
       mode: (map['mode'] as String?) ?? 'walk',
+      modeLabel: (map['modeLabel'] as String?)?.trim(),
       distanceM: (map['distanceM'] as num?)?.toInt() ?? 0,
       durationMin: (map['durationMin'] as num?)?.toInt() ?? 0,
+      reason: (map['reason'] as String?)?.trim(),
+      pricingStatus: (map['pricingStatus'] as String?)?.trim(),
+      estimatedCostMinUserMinor:
+          (map['estimatedCostMinUserMinor'] as num?)?.toInt(),
+      estimatedCostMaxUserMinor:
+          (map['estimatedCostMaxUserMinor'] as num?)?.toInt(),
+      costScope: (map['costScope'] as String?)?.trim(),
+      sourceMethod: (map['sourceMethod'] as String?)?.trim(),
+      sourceUrl: (map['sourceUrl'] as String?)?.trim(),
     );
   }
 
-  Map<String, dynamic> toMap() => {
-        'mode': mode,
-        'distanceM': distanceM,
-        'durationMin': durationMin,
-      };
+  Map<String, dynamic> toMap() {
+    String? clampOpt(String? raw, int maxLen) {
+      final t = raw?.trim();
+      if (t == null || t.isEmpty) return null;
+      return t.length <= maxLen ? t : t.substring(0, maxLen).trim();
+    }
+
+    final safeMode =
+        (mode == 'drive' || mode == 'transit' || mode == 'walk') ? mode : 'walk';
+    final safeModeLabel = clampOpt(modeLabel, 60);
+    final safeReason = clampOpt(reason, 300);
+    final safePricingStatus = switch (pricingStatus?.trim().toUpperCase()) {
+      'FREE' => 'FREE',
+      'VERIFIED' => 'VERIFIED',
+      'ESTIMATED' => 'ESTIMATED',
+      'UNAVAILABLE' => 'UNAVAILABLE',
+      _ => null,
+    };
+    final safeCostScope = switch (costScope?.trim().toUpperCase()) {
+      'FREE' => 'FREE',
+      'PER_PERSON' => 'PER_PERSON',
+      'PER_VEHICLE' => 'PER_VEHICLE',
+      _ => null,
+    };
+    final safeSourceMethod = clampOpt(sourceMethod, 200);
+    final rawUrl = clampOpt(sourceUrl, 1500);
+    final safeUrl = (rawUrl != null &&
+            (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')))
+        ? rawUrl
+        : null;
+
+    return {
+      'mode': safeMode,
+      'modeLabel': ?safeModeLabel,
+      'distanceM': distanceM < 0 ? 0 : distanceM,
+      'durationMin': durationMin < 0 ? 0 : durationMin,
+      'reason': ?safeReason,
+      'pricingStatus': ?safePricingStatus,
+      if (estimatedCostMinUserMinor != null && estimatedCostMinUserMinor! >= 0)
+        'estimatedCostMinUserMinor': estimatedCostMinUserMinor,
+      if (estimatedCostMaxUserMinor != null && estimatedCostMaxUserMinor! >= 0)
+        'estimatedCostMaxUserMinor': estimatedCostMaxUserMinor,
+      'costScope': ?safeCostScope,
+      'sourceMethod': ?safeSourceMethod,
+      'sourceUrl': ?safeUrl,
+    };
+  }
 }
 
 /// Unified Place-Based Pricing attached to AI route stops and Firestore TripStops.
